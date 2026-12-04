@@ -9,6 +9,12 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
+import com.yinling.core.MarkdownLite
 
 /**
  * The floating panel's vocabulary, in plain Views.
@@ -22,6 +28,9 @@ import android.widget.TextView
  * while it changes shape.
  */
 object OverlayUi {
+
+    /** The action band of the floating panel: a hair cooler than white, so it reads as a footer. */
+    val footerTint = 0xFFF6FAF8.toInt()
 
     /** A line of text with the panel's type scale. */
     fun text(
@@ -44,12 +53,37 @@ object OverlayUi {
         orientation = LinearLayout.VERTICAL
     }
 
-    /** A tinted, rounded block used for the part of the message that matters. */
-    fun tinted(context: Context, text: String, tint: Int, textColor: Int = Elder.ink.toArgb()): TextView =
-        text(context, text, Elder.body.value, textColor).apply {
-            setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
-            background = rounded(tint, dp(context, 12).toFloat())
+    /**
+     * 结论文本的排版。
+     *
+     * 模型习惯输出 `**加粗**`、标题与列表；直接显示给老人就是一堆看不懂的符号——真机实测里
+     * `**取件码：30-1-4006**` 就这样压在了最关键的信息上。解析逻辑在 core 的 [MarkdownLite]
+     *（有回归覆盖），这里只把它映射成 View 的 span。
+     */
+    fun markdown(context: Context, value: String, sizeSp: Float, color: Int): TextView = TextView(context).apply {
+        textSize = sizeSp
+        setTextColor(color)
+        // 行距略放开：老人的结论文本常常是多行列表
+        setLineSpacing(0f, 1.3f)
+        text = SpannableStringBuilder().apply {
+            MarkdownLite.lines(value).forEachIndexed { index, line ->
+                if (index > 0) append('\n')
+                if (line.bullet) append("· ")
+                val lineStart = length
+                line.spans.forEach { span ->
+                    val from = length
+                    append(span.text)
+                    if (span.bold) setSpan(StyleSpan(Typeface.BOLD), from, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (span.code) setSpan(TypefaceSpan("monospace"), from, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (line.heading > 0) {
+                    val scale = when (line.heading) { 1 -> 1.25f; 2 -> 1.12f; else -> 1.05f }
+                    setSpan(RelativeSizeSpan(scale), lineStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(StyleSpan(Typeface.BOLD), lineStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
         }
+    }
 
     /** `● 正在办` — the same shape as the home screen's status line. */
     fun statusRow(context: Context, phase: TaskPhase): LinearLayout = LinearLayout(context).apply {
@@ -63,12 +97,36 @@ object OverlayUi {
         )
     }
 
-    private fun dot(context: Context, color: Int): View = View(context).apply {
+    /** A plain filled dot, the shared "state" mark of the home screen and the panel. */
+    fun dot(context: Context, color: Int, sizeDp: Int = 16): View = View(context).apply {
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(color)
         }
-        layoutParams = LinearLayout.LayoutParams(dp(context, 16), dp(context, 16))
+        layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
+    }
+
+    /**
+     * A quiet text button: the second-tier actions (暂停、结束、找家人) that must be reachable but
+     * should not compete with the one obvious action.
+     */
+    fun quiet(context: Context, label: String, onClick: () -> Unit): Button = Button(context).apply {
+        text = label
+        textSize = Elder.hint.value
+        isAllCaps = false
+        background = null
+        backgroundTintList = null
+        stateListAnimator = null
+        elevation = 0f
+        setTextColor(brandDeep)
+        minHeight = dp(context, 44)
+        setPadding(dp(context, 8), 0, dp(context, 8), 0)
+        foreground = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x1F087E75),
+            null,
+            null,
+        )
+        setOnClickListener { onClick() }
     }
 
     /**
@@ -108,14 +166,24 @@ object OverlayUi {
         stateListAnimator = null
         elevation = 0f
         val radius = dp(context, Elder.radius.value).toFloat()
+        // Keep the shape flat (no Material tint/elevation) but give it a real pressed state: without
+        // the ripple the custom background swallowed every touch cue.
+        val shape = if (primary) {
+            rounded(brand, radius)
+        } else {
+            rounded(android.graphics.Color.WHITE, radius).apply {
+                setStroke(dp(context, 1), line)
+            }
+        }
+        background = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(if (primary) 0x33FFFFFF.toInt() else 0x1F087E75),
+            shape,
+            null,
+        )
         if (primary) {
-            background = rounded(brand, radius)
             setTextColor(android.graphics.Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         } else {
-            background = rounded(android.graphics.Color.WHITE, radius).apply {
-                setStroke(dp(context, 1), line)
-            }
             setTextColor(brandDeep)
         }
         setOnClickListener { onClick() }
@@ -143,7 +211,7 @@ object OverlayUi {
             minWidth = dp(context, 72)
             minHeight = dp(context, 38)
             setOnClickListener { onClick() }
-            contentDescription = "展开银龄专线接线台"
+            contentDescription = "展开银龄智办接线台"
         }
 
     /** The panel shell; its colour and radius are animated while it changes size. */

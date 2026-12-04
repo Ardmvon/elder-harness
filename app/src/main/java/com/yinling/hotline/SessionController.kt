@@ -1,16 +1,29 @@
 package com.yinling.hotline
 
+import com.yinling.core.SavedSession
+import com.yinling.core.SessionStore
+
+import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import android.net.Uri
 import com.yinling.core.ActionApproval
+import com.yinling.core.ActionSignature
 import com.yinling.core.AgentHook
 import com.yinling.core.AgentLoop
 import com.yinling.core.AgentMessage
 import com.yinling.core.AgentOutcome
+import com.yinling.core.CandidateEvidence
+import com.yinling.core.CandidatePolicy
+import com.yinling.core.EvidenceLedger
+import com.yinling.core.EvidenceLog
 import com.yinling.core.PauseReason
 import com.yinling.core.AgentStep
+import com.yinling.core.MechanicalFirstReviewer
+import com.yinling.core.RunEvidence
 import com.yinling.core.ScreenElement
 import com.yinling.core.ScreenSnapshot
+import com.yinling.core.SkillRevision
 import com.yinling.core.ToolCall
 import com.yinling.core.ToolInvocation
 import kotlinx.coroutines.CompletableDeferred
@@ -32,14 +45,18 @@ data class SessionState(
     val message: String = "说出要办的事，我来帮您看下一步。",
     val phase: TaskPhase = TaskPhase.IDLE,
     val step: Int = 0,
+    val trialSkill: String = "",
     /** One-tap answers offered by the model while it waits for the person. */
     val options: List<String> = emptyList(),
     /** A confirmation is on screen; the answers apply to the call that is waiting. */
     val hasPendingApproval: Boolean = false,
     /** The agent stopped because this step has to be done by the person themselves. */
     val needsPersonStep: Boolean = false,
-    /** The person reported an action, but the phone could not verify its external result. */
-    val outcomeUnverified: Boolean = false,
+    /**
+     * The local check could not confirm the result. The task is neither finished nor failed: the
+     * person can confirm what they see on the screen, or ask the assistant to continue.
+     */
+    val awaitingReview: Boolean = false,
     /** A message from the trusted circle, shown as a big card and read aloud. */
     val circleMessage: PendingMessage? = null,
     /** The task passed the local completion check; waiting for the elder to say "this worked". */
@@ -64,6 +81,13 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
     /** The trusted-circle server, if the family has paired this phone with one. */
     val server = ServerClient(app)
 
+    var excludedApps: Set<String>
+        // Empty by default so the task set can read the apps it is about; the person can still
+        // add package names in 设置 → 模型 → 不读取和操作的应用包名.
+        get() = prefs.getString("excluded_apps", "")
+            .orEmpty().split(',', '\n').map(String::trim).filter(String::isNotEmpty).toSet()
+        set(value) { prefs.edit().putString("excluded_apps", value.joinToString(",")).apply() }
+
     /** Whether this phone can actually speak, for the settings screen. */
     fun speakerStatus(): String = app.speaker.status()
 
@@ -81,14 +105,90 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         session.onInstruction = { spoken -> handleVoiceInstruction(spoken) }
     }
 
+    /**
+     * Raised once a spoken instruction has been accepted ("停" excepted).
+     *
+     * The home screen uses it to get out of the way: from then on the floating panel is the surface,
+     * and keeping our own page on top would hide the app the assistant is about to read.
+     */
+    var onSpokenInstructionHandled: (() -> Unit)? = null
+
     /** Whether the assistant reads its lines out loud. */
     var speakerEnabled: Boolean
         get() = app.speaker.enabled
         set(value) {
             app.speaker.enabled = value
         }
+
+    /**
+     * Repeats the current line on purpose ("再念一遍").
+     *
+     * Deferred to [Speaker.replay] so the automatic dedupe window never swallows the request.
+     */
+    fun replayCurrent() {
+        val current = state.value
+        val text = current.circleMessage?.let { circleSpeech(it) } ?: current.message
+        if (text.isNotBlank()) app.speaker.replay(text)
+    }
+
+    /** The line "复制结果" / "分享" works on: null until the task produced something to keep. */
+    fun shareableText(): String? {
+        val current = state.value
+        val settled = current.phase == TaskPhase.COMPLETED ||
+            current.phase == TaskPhase.CANNOT ||
+            current.awaitingReview
+        return current.message.takeIf { settled && it.isNotBlank() }
+    }
+
+    /** Copies the current result to the clipboard; false when there is nothing to copy. */
+    fun copyResult(): Boolean {
+        val text = shareableText() ?: return false
+        val clipboard = app.getSystemService(android.content.ClipboardManager::class.java) ?: return false
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("银龄智办", text))
+        Toast.makeText(app, "结果已复制，可以去微信里粘贴。", Toast.LENGTH_LONG).show()
+        return true
+    }
+
+    /** Opens the system share sheet with the current result. */
+    fun shareResult(): Boolean {
+        val text = shareableText() ?: return false
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        app.startActivity(
+            Intent.createChooser(send, "把结果发给家人").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        return true
+    }
+
+    /**
+     * Whether the microphone reopens by itself after a sentence (conversation mode).
+     *
+     * Off by default: on this phone's hardware the recogniser regularly hears the phone's own
+     * speaker, and a phantom sentence both looks like a command and stops whatever task is running.
+     * The person taps the circle again to speak; nothing reopens the microphone on its own.
+     */
+    var autoListen: Boolean
+        get() = prefs.getBoolean("voice_auto_listen", false)
+        set(value) { prefs.edit().putBoolean("voice_auto_listen", value).apply() }
+
+    /**
+     * How much the provider may think before answering (planner and reviewer both).
+     *
+     * Off by default: it is the fastest setting and the task loop's job is concrete screen work, not
+     * open reasoning. The setting exists for the cases where a harder task needs it.
+     */
+    var thinkingLevel: ThinkingLevel
+        get() = prefs.getString("thinking_level", ThinkingLevel.OFF.name)
+            ?.let { name -> runCatching { ThinkingLevel.valueOf(name) }.getOrNull() }
+            ?: ThinkingLevel.OFF
+        set(value) { prefs.edit().putString("thinking_level", value.name).apply() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val sessions = SessionStore(app)
+    private val sessions = SessionStore(app.filesDir, onFailure = {
+        LoopLog.event("[session] 保存失败，本次进度可能无法恢复")
+        android.widget.Toast.makeText(app, "进度未能保存，请不要关闭应用；可先停止后重试。", android.widget.Toast.LENGTH_LONG).show()
+    })
     private val mutableState = MutableStateFlow(initialState())
     val state = mutableState.asStateFlow()
 
@@ -96,7 +196,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         get() = prefs.getString("endpoint", "https://api.deepseek.com").orEmpty()
         set(value) { prefs.edit().putString("endpoint", value).apply() }
     var model: String
-        get() = prefs.getString("model", "deepseek-chat").orEmpty()
+        get() = prefs.getString("model", "deepseek-flash").orEmpty()
         set(value) { prefs.edit().putString("model", value).apply() }
     var familyName: String
         get() = prefs.getString("family_name", "家人").orEmpty()
@@ -114,12 +214,12 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
      * person is actually asked in normal use.
      */
     var autoConfirm: Boolean
-        get() = prefs.getBoolean("auto_confirm", false)
-        set(value) { prefs.edit().putBoolean("auto_confirm", value).apply() }
+        get() = BuildConfig.DEBUG && SkillCatalog.trial == null && prefs.getBoolean("auto_confirm", false)
+        set(value) { prefs.edit().putBoolean("auto_confirm", value && BuildConfig.DEBUG).apply() }
 
     /** Developer mode: the debug channel is open and the full loop is written to a log file. */
     var developerMode: Boolean
-        get() = prefs.getBoolean("developer_mode", false)
+        get() = BuildConfig.DEBUG && prefs.getBoolean("developer_mode", false)
         set(value) {
             prefs.edit().putBoolean("developer_mode", value).apply()
             LoopLog.enabled = value
@@ -136,8 +236,8 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         get() = cachedApiKey ?: SecretStore.load(app).also { cachedApiKey = it }
         set(value) {
             val trimmed = value.trim()
+            check(SecretStore.save(app, trimmed)) { "访问密钥未能安全保存，原配置未更换" }
             cachedApiKey = trimmed
-            SecretStore.save(app, trimmed)
         }
 
     private val phoneTools = AndroidPhoneTools(app)
@@ -160,17 +260,38 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         askPlannerForText(instructions, prompt)
     }
 
+    /**
+     * Verdict of the most recent finished run. Only `Supported` may ever produce a candidate — a
+     * hallucinated success must not feed the skill loop.
+     */
+    private var lastVerdict: String = ""
+
+    /** Token totals for the current run, recorded in the local evidence ledger. */
+    private var runPromptTokens: Int = 0
+    private var runCompletionTokens: Int = 0
+
     /** Id of the task currently loaded, so its transcript can be saved and resumed. */
     private var sessionId: String = prefs.getString(KEY_CURRENT_SESSION, null)
         ?.takeIf { it.isNotBlank() }
         ?: newSessionId().also { prefs.edit().putString(KEY_CURRENT_SESSION, it).apply() }
     private var loop: AgentLoop? = null
+    private var nextSkillTrial: Skill? = null
     private var job: Job? = null
     private var skillJob: Job? = null
     private var confirmation: CompletableDeferred<Boolean>? = null
 
     /** Once the person allows a coordinate tap in this run, do not ask again. */
     private var blindTapApproved = false
+
+    /**
+     * Whether the person has already answered "may I send a screenshot to the vision model?".
+     *
+     * Asked once per run, and the answer is remembered either way — a refusal must not turn into the
+     * same question on every unreadable page. This is what makes `screenshot`'s declared
+     * `needsApproval` real: the loop photographs blind pages on its own, and that image leaves the
+     * phone.
+     */
+    private var screenshotDecided = false
     private var pendingApprovalPrompt: String? = null
 
     private fun initialState(): SessionState {
@@ -189,19 +310,25 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         return SessionState(
             goal = if (resumable) goal else "",
             message = when {
-                saved?.outcomeUnverified == true -> "上次的结果无法核实。请查看原页面，或结束这件事。"
+                saved?.awaitingReview == true -> "上次的结果没能自动核实。您看一眼原页面，确认办好了，或让我接着办。"
                 resumable -> "上次的事还可以接着办。"
                 else -> "说出要办的事，我来帮您看下一步。"
             },
             phase = if (resumable) TaskPhase.PAUSED else TaskPhase.IDLE,
-            outcomeUnverified = resumable && saved?.outcomeUnverified == true,
+            awaitingReview = resumable && saved?.awaitingReview == true,
         )
     }
 
     // ---- task lifecycle -----------------------------------------------------
 
+    fun queueSkillTrial(skill: Skill): Boolean {
+        if (!BuildConfig.DEBUG || !developerMode || com.yinling.core.SkillLint.lint(skill).rejected) return false
+        autoConfirm = false
+        nextSkillTrial = skill
+        return true
+    }
+
     fun start(goal: String) {
-        LoopLog.event("[session] start goal=${goal.take(40)}")
         if (goal.isBlank()) return
         // Snapshot the interrupted task before cancelling it; the loop may otherwise still be
         // appending its own tool result while we are saving.
@@ -210,21 +337,41 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         skillJob?.cancel()
         skillJob = null
         sessionId = newSessionId()
+        LoopLog.clear()
+        LoopLog.event("[session] start id=$sessionId goal=${goal.take(40)}")
         prefs.edit()
             .putString("goal", goal.trim())
             .putString(KEY_CURRENT_SESSION, sessionId)
             .apply()
         loop = null
         blindTapApproved = false
-        mutableState.value = SessionState(goal.trim(), "正在看看当前页面。", TaskPhase.WORKING)
+        screenshotDecided = false
+        lastVerdict = ""
+        runPromptTokens = 0
+        runCompletionTokens = 0
+        SkillCatalog.trial = nextSkillTrial.takeIf { BuildConfig.DEBUG && developerMode && !autoConfirm }
+        nextSkillTrial = null
+        mutableState.value = SessionState(goal.trim(), "正在看看当前页面。", TaskPhase.WORKING,
+            trialSkill = SkillCatalog.trial?.let { "${it.stableId}@${it.version}" }.orEmpty())
+        LoopLog.event("[session] mode auto_confirm=$autoConfirm trial=${state.value.trialSkill.ifBlank { "none" }}")
         launch(resume = false)
     }
 
     /** Continues a task from the saved list, restoring the exact conversation the model saw. */
     fun restore(id: String) {
         val saved = sessions.load(id) ?: return
+        SkillCatalog.trial = null
         val running = buildLoop()
-        if (!running.restore(saved.messages, saved.steps)) return
+        // Keep the task's own start time when it was saved, so a resumed run does not treat its
+        // earlier work as history that predates the task.
+        val evidence = EvidenceLedger(saved.observations)
+        if (!running.restore(
+                saved.messages,
+                saved.steps,
+                saved.startedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                evidence,
+            )
+        ) return
         job?.cancel()
         skillJob?.cancel()
         skillJob = null
@@ -236,16 +383,45 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             .apply()
         mutableState.value = SessionState(
             goal = saved.goal,
-            message = if (saved.outcomeUnverified) "上次的结果无法核实。请查看原页面，或结束这件事。" else "接着上次没办完的事。",
+            message = if (saved.awaitingReview) "上次的结果没能自动核实。您看一眼原页面，确认办好了，或让我接着办。" else "接着上次没办完的事。",
             phase = TaskPhase.PAUSED,
             step = saved.steps,
-            outcomeUnverified = saved.outcomeUnverified,
+            awaitingReview = saved.awaitingReview,
         )
         LoopLog.event("[session] restore id=$id goal=${saved.goal.take(30)} messages=${saved.messages.size} cached prefix reused")
-        if (!saved.outcomeUnverified) launch(resume = true)
+        if (!saved.awaitingReview) launch(resume = true)
     }
 
     fun history(): List<SavedSession> = sessions.list()
+
+    /** What the assistant has been asked to remember across tasks. */
+    fun memoryFacts(): List<String> = app.memories.facts()
+
+    /**
+     * 一切皆插件: 家人模式's whole capability surface. The chat, its prompt and the settings page
+     * all read from this one registry; a new ability is one entry in its plugin list.
+     */
+    fun familyPluginRegistry(context: Context): FamilyToolRegistry =
+        FamilyToolRegistry(context, this, app.memories, app.skills)
+
+    /** Family-side control: forget one fact (substring) or everything when [text] is blank. */
+    fun forgetMemory(text: String = ""): Int = app.memories.forget(text)
+
+    /**
+     * The answer to "刚才你做了什么？" — spoken locally, without a model call.
+     *
+     * The transcript is on disk already; asking the provider would cost a round trip for something
+     * the phone knows exactly.
+     */
+    fun lastTaskSpeech(): String? {
+        val last = sessions.list().firstOrNull { it.goal.isNotBlank() } ?: return null
+        val result = when {
+            last.awaitingReview -> "结果还没能自动核实。"
+            last.unfinished -> "这件事还没办完。"
+            else -> "这件事办好了。"
+        }
+        return "刚才我帮您办的是：${last.goal}。$result"
+    }
 
     fun deleteSession(id: String) {
         if (id == sessionId) finish()
@@ -268,18 +444,25 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
                 id = sessionId,
                 goal = state.value.goal,
                 updatedAt = System.currentTimeMillis(),
-                status = when (state.value.phase) {
-                    TaskPhase.COMPLETED -> "done"
-                    else -> if (state.value.outcomeUnverified) "unverified" else "paused"
+                status = when {
+                    state.value.phase == TaskPhase.COMPLETED -> "done"
+                    state.value.awaitingReview -> "review"
+                    else -> "paused"
                 },
                 steps = running.stepCount,
                 messages = conversation,
+                startedAt = running.startedAt,
+                observations = running.evidence.observations,
             ),
         )
     }
 
+    /**
+     * Continues a task. A result that is awaiting review is resumable too: "I could not confirm it"
+     * means the person may ask for more work, not that the task is closed.
+     */
     fun resume() {
-        if (state.value.goal.isBlank() || state.value.outcomeUnverified ||
+        if (state.value.goal.isBlank() ||
             state.value.phase !in setOf(TaskPhase.PAUSED, TaskPhase.NEEDS_PERSON, TaskPhase.NEEDS_FAMILY, TaskPhase.CANNOT)
         ) return
         launch(resume = true)
@@ -368,7 +551,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
                         return@launch
                     }
                     val planner = CloudPlanner(
-                        config = ModelConfig(endpoint, model, apiKey, visionEnabled = true),
+                        config = ModelConfig(endpoint, model, apiKey, visionEnabled = true, thinking = thinkingLevel),
                         log = ::logPlanner,
                     )
                     var samples = 0
@@ -495,6 +678,18 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
      * The elder confirms this result was real. Only now do we summarize the run into a candidate
      * skill; the model's own "done" is not enough, and the skill is not active until the family
      * adopts it in settings.
+     *
+     * Five rules are applied first, all of them deterministic and none of them costing a model call
+     * ([CandidatePolicy]):
+     *
+     *  1. the run's verdict must be `Supported` and the real outcome confirmed by the person;
+     *  2. the same `goal_family` must have at least one archived failure — a skill has to fix
+     *     something that actually failed;
+     *  3. matching `apps + goal_family + first three actions` produces a *revision* of the existing
+     *     id rather than a new one (this is what replaces the old `_2` suffix);
+     *  4. two independent successes in the family are required before Tier 2; a single trajectory
+     *     still produces a candidate but stays non-selectable;
+     *  5. Tier 0 lint runs before anything is stored, and redaction is inherited from `SkillWriter`.
      */
     fun confirmTaskSuccess() {
         if (state.value.phase != TaskPhase.COMPLETED || !state.value.awaitingSuccessConfirmation) return
@@ -506,16 +701,67 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             message = "正在把这次步骤记成候选技巧…",
         )
         skillJob = scope.launch {
-            val skill = runCatching {
-                skillWriter.draft(goal, lastScreenApp, running.conversation)
+            val family = SkillCatalog.familyOf(goal)
+            val evidence = app.skills.evidence()
+            val successes = EvidenceLog.successes(evidence, family).size
+            val failures = EvidenceLog.failures(evidence, family)
+            val signature = ActionSignature.of(
+                running.conversation
+                    .filter { it.role == AgentMessage.Role.ASSISTANT }
+                    .flatMap { message -> message.toolCalls.map { it.tool } },
+            )
+            val incumbent = SkillRevision.findExisting(
+                existing = app.skills.knownSkills(),
+                apps = lastScreenApp?.let { setOf(it) } ?: emptySet(),
+                goalFamily = family,
+                signature = signature,
+            )
+            val decision = CandidatePolicy.decide(
+                CandidateEvidence(
+                    goalFamily = family,
+                    verdict = lastVerdict,
+                    realOutcomeDone = true,
+                    sameFamilyFailures = failures.size,
+                    sameFamilySuccesses = successes,
+                    existingRevisionId = incumbent?.stableId,
+                ),
+            )
+            if (!decision.draft) {
+                LoopLog.event("[skill] 不生成候选：${decision.blockedBy}")
+                mutableState.value = state.value.copy(
+                    message = "这次没有记成技巧（${decision.blockedBy.firstOrNull().orEmpty()}），不影响刚才的结果。",
+                )
+                return@launch
+            }
+            val drafted = runCatching {
+                skillWriter.draft(
+                    goal = goal,
+                    appPackage = lastScreenApp,
+                    transcript = running.conversation,
+                    goalFamily = family,
+                    evidenceRun = startedSession,
+                    baselineRun = failures.lastOrNull()?.runId.orEmpty(),
+                )
             }.getOrNull()
             if (sessionId != startedSession) return@launch
-            val saved = skill != null && app.skills.saveCandidate(skill)
+            // A revision must keep the incumbent id, otherwise "the second version of the same method"
+            // becomes a second skill competing for the same situation.
+            val prepared = drafted?.copy(
+                id = decision.revisionOf ?: drafted.stableId,
+                verifiedRuns = successes,
+                regressionResult = "pending",
+            )
+            val report = prepared?.let { app.skills.lint(it) }
+            if (report?.rejected == true) {
+                LoopLog.event("[skill] 候选被 Tier0 拒绝：${report.codes}")
+            }
+            val saved = prepared != null && report?.rejected != true && app.skills.saveCandidate(prepared)
             mutableState.value = state.value.copy(
-                message = if (saved) {
-                    "已把这次步骤记成候选技巧，可在「家人设置 → 技巧」里查看。"
-                } else {
-                    "这次步骤没记下来，不影响刚才的结果。"
+                message = when {
+                    saved && !decision.eligibleForTier2 ->
+                        "已记成候选技巧，但只有 1 次成功验证，还不能自动启用；再办成一次才进回归测试。"
+                    saved -> "已把这次步骤记成候选技巧，可在「家人设置 → 技巧」里查看。"
+                    else -> "这次步骤没记下来，不影响刚才的结果。"
                 },
             )
         }
@@ -528,7 +774,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             phase = TaskPhase.WORKING,
             hasPendingApproval = false,
             needsPersonStep = false,
-            outcomeUnverified = false,
+            awaitingReview = false,
         )
         job = scope.launch {
             try {
@@ -551,8 +797,18 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
                     }
                     sessionId = saved.id
                     prefs.edit().putString(KEY_CURRENT_SESSION, sessionId).apply()
-                    if (running.restore(saved.messages, saved.steps)) {
-                        LoopLog.event("[session] restored from disk id=$sessionId messages=${saved.messages.size}")
+                    val evidence = EvidenceLedger(saved.observations)
+                    if (running.restore(
+                            saved.messages,
+                            saved.steps,
+                            saved.startedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                            evidence,
+                        )
+                    ) {
+                        LoopLog.event(
+                            "[session] restored from disk id=$sessionId messages=${saved.messages.size} " +
+                                "observations=${saved.observations.size}",
+                        )
                     }
                 }
                 val outcome = if (resume) running.resume() else running.start(state.value.goal)
@@ -564,7 +820,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             } catch (error: Throwable) {
                 LoopLog.event("[session] CRASH ${error.javaClass.simpleName}: ${error.message}")
                 mutableState.value = state.value.copy(
-                    message = "接线员出错了：${error.message}",
+                    message = "助手出错了：${error.message}",
                     phase = TaskPhase.PAUSED,
                 )
             }
@@ -573,23 +829,43 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
 
     private fun buildLoop(): AgentLoop {
         val hook = hook()
+        val config = ModelConfig(endpoint, model, apiKey, visionEnabled, thinking = thinkingLevel)
+        // Cross-task memory: short facts the person asked to remember. Injected as background only;
+        // the instructions say to trust the page when they conflict.
+        val memories = app.memories.promptSection()
+        if (memories.isNotBlank()) LoopLog.event("[memory] injected ${app.memories.facts().size} facts")
         return AgentLoop(
         planner = CloudPlanner(
-            config = ModelConfig(endpoint, model, apiKey, visionEnabled),
+            config = config,
             log = ::logPlanner,
             onUsage = { prompt, completion, cached -> hook.onUsage(prompt, completion, cached) },
+            onDelta = deltaTicker(),
         ),
         tools = phoneTools,
         approval = approval(),
-        instructions = CloudPlanner.INSTRUCTIONS + SkillCatalog.summary(),
+        instructions = CloudPlanner.INSTRUCTIONS + memories + SkillCatalog.summary(),
         hook = hook,
         renderScreen = { screen ->
             lastScreenApp = screen.app
-            com.yinling.core.PhoneToolCatalog.render(screen) +
-                SkillCatalog.hintFor(screen.app) +
+            // `requires` must be judged on the page the model is actually shown, with the non-page
+            // decorations stripped — the same expression Tier 1's shadow replay uses. The hint is
+            // appended *after* the observation is taken, so its own `提示：` line can never satisfy
+            // a skill's precondition (which is also why the observation is taken from the raw render).
+            val page = com.yinling.core.PhoneToolCatalog.render(screen)
+            val observation = com.yinling.core.SkillShadow.observationFor(page)
+            page +
+                SkillCatalog.hintFor(screen.app, SkillCatalog.familyOf(state.value.goal), observation) +
                 keyboardNote(screen)
         },
         logger = { LoopLog.event(it) },
+        // Completion is judged in two stages. The local rules run first: they can see that the claim
+        // contradicts this run's own action log (no payment was made, yet the model reports one).
+        // Only if they pass is the separate model call asked, and it sees only the claim and the
+        // run's own evidence, never the acting model's reasoning. Any failure degrades to asking
+        // the person, never to a silent "done".
+        reviewer = MechanicalFirstReviewer(CloudReviewer(config, log = { LoopLog.event(it) },
+            onUsage = { prompt, completion, cached -> hook.onUsage(prompt, completion, cached) })),
+        fallbackTapOnNoEffect = true,
         )
     }
 
@@ -617,10 +893,29 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
 
     private fun logPlanner(message: String) = LoopLog.event("[planner] $message")
 
+    /**
+     * Streaming leaves no trace on a device unless something records it.
+     *
+     * One line per second is enough to confirm the stream really is arriving and to see when it
+     * stalls; one line per token would bury the log the developer needs to read.
+     */
+    private fun deltaTicker(): (String) -> Unit {
+        var lastLoggedAt = 0L
+        var characters = 0
+        return { piece ->
+            characters += piece.length
+            val now = System.currentTimeMillis()
+            if (now - lastLoggedAt >= 1_000) {
+                lastLoggedAt = now
+                LoopLog.event("[planner] 流式接收中… 已收到 ${characters} 字")
+            }
+        }
+    }
+
     /** A one-off text completion for the skill writer, using the same model as the task. */
     private suspend fun askPlannerForText(instructions: String, prompt: String): String? {
         val planner = CloudPlanner(
-            config = ModelConfig(endpoint, model, apiKey, visionEnabled),
+            config = ModelConfig(endpoint, model, apiKey, visionEnabled, thinking = thinkingLevel),
             log = ::logPlanner,
         )
         return when (
@@ -650,6 +945,9 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             if (autoConfirm) return false
             val ask = when (invocation.tool) {
                 "tap_xy" -> !blindTapApproved
+                // The screen leaves the phone: it goes to the configured vision model. That is a
+                // different decision from "use vision at all", so it is asked once per run.
+                "screenshot" -> !screenshotDecided
                 else -> false
             }
             LoopLog.event(if (ask) "[approval] 需要老人确认 ${invocation.tool}" else "[approval] 直接执行 ${invocation.tool}")
@@ -669,15 +967,57 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
                 message = when {
                     invocation.tool == "tap_xy" ->
                         "这一页读不到控件，我要直接点屏幕上的位置。可以吗？（同意后这次不再多问）"
+                    invocation.tool == "screenshot" ->
+                        "这一页读不到文字，我需要截一张屏幕图像，发给已配置的视觉模型来看。" +
+                            "可以吗？（同意后这次不再多问）"
                     else -> pendingApprovalPrompt ?: "确认进行这一步操作吗？"
                 },
                 phase = TaskPhase.CONFIRMING,
                 hasPendingApproval = true,
             )
+            app.speaker.say(state.value.message + "如果看不到按钮，请从通知栏或桌面打开银龄智办。")
+            return try {
+                val approved = answer.await()
+                // Remembered either way: a refusal must not become the same question on every
+                // unreadable page for the rest of the run.
+                if (invocation.tool == "screenshot") screenshotDecided = true
+                if (approved) {
+                    if (invocation.tool == "tap_xy") blindTapApproved = true
+                    mutableState.value = state.value.copy(
+                        phase = TaskPhase.WORKING,
+                        hasPendingApproval = false,
+                    )
+                }
+                approved
+            } finally {
+                if (confirmation === answer) {
+                    confirmation = null
+                    pendingApprovalPrompt = null
+                }
+            }
+        }
+
+        /**
+         * 目标一致性：打开一个这件事还没碰过的应用，是循环无法自行判断的导航——页面里的注入内容
+         * 也可能要求它这么做。因此每个新应用只问一次，正好问在"要不要去这个 App"这个决策点上；
+         * 同一个应用再次打开不再重复打扰。此前 open_app 属于"低风险直接执行"，等于目标劫持无人把关。
+         */
+        override suspend fun confirmNewApp(app: String, invocation: ToolInvocation): Boolean {
+            if (autoConfirm) {
+                LoopLog.event("[dev] 自动确认打开新应用 $app")
+                return true
+            }
+            val answer = CompletableDeferred<Boolean>()
+            confirmation = answer
+            mutableState.value = state.value.copy(
+                message = "这件事还没用到「$app」。要打开它吗？",
+                phase = TaskPhase.CONFIRMING,
+                hasPendingApproval = true,
+            )
+            this@SessionController.app.speaker.say(state.value.message + "如果看不到按钮，请从通知栏或桌面打开银龄智办。")
             return try {
                 val approved = answer.await()
                 if (approved) {
-                    if (invocation.tool == "tap_xy") blindTapApproved = true
                     mutableState.value = state.value.copy(
                         phase = TaskPhase.WORKING,
                         hasPendingApproval = false,
@@ -695,7 +1035,6 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
 
     private fun hook() = object : AgentHook {
         override fun onAction(display: String) {
-            LoopLog.transcript(loop?.conversation.orEmpty())
             mutableState.value = state.value.copy(
                 message = display,
                 phase = TaskPhase.WORKING,
@@ -722,7 +1061,22 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             app.speaker.say(display)
         }
 
+        /**
+         * The model is thinking.
+         *
+         * No speech: the person does not need to hear "thinking" out loud on every step, and the
+         * screen already carries a message from the previous action. What this fixes is the silence
+         * on screen for the whole request, which on a slow model is tens of seconds of no change at
+         * all — indistinguishable from a phone that has stopped working.
+         */
+        override fun onThinking() {
+            if (state.value.phase != TaskPhase.WORKING) return
+            mutableState.value = state.value.copy(message = "正在想办法…")
+        }
+
         override fun onUsage(promptTokens: Int, completionTokens: Int, cachedTokens: Int) {
+            runPromptTokens += promptTokens
+            runCompletionTokens += completionTokens
             val rate = if (promptTokens > 0) cachedTokens * 100 / promptTokens else 0
             lastUsage = "输入${promptTokens}（缓存${cachedTokens}，$rate%）/ 输出${completionTokens}"
             LoopLog.event("usage prompt=$promptTokens completion=$completionTokens cached=$cachedTokens rate=$rate%")
@@ -748,53 +1102,56 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         val running = loop
         val steps = running?.stepCount ?: 0
         LoopLog.transcript(running?.conversation.orEmpty())
+        LoopLog.event("settle_flags: needs_person=${outcome is AgentOutcome.NEEDS_PERSON ||
+            (outcome is AgentOutcome.PAUSED && outcome.needsPerson)}")
         LoopLog.event("settle: ${outcome::class.simpleName} steps=$steps msg=${outcome.message}")
-        LoopLog.saveScreenshot()
+        recordRunEvidence(outcome, steps)
         when (outcome) {
             is AgentOutcome.COMPLETED -> {
                 mutableState.value = state.value.copy(
                     message = outcome.message, phase = TaskPhase.COMPLETED,
                     step = steps, hasPendingApproval = false, awaitingSuccessConfirmation = true,
+                    awaitingReview = false,
                 )
             }
             is AgentOutcome.PAUSED -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.PAUSED,
                 step = steps, hasPendingApproval = false, needsPersonStep = outcome.needsPerson,
-                outcomeUnverified = outcome.reason == PauseReason.OUTCOME_UNVERIFIED,
+                awaitingReview = outcome.reason == PauseReason.OUTCOME_UNVERIFIED,
             )
             is AgentOutcome.STUCK -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.PAUSED,
                 step = steps, hasPendingApproval = false, needsPersonStep = false,
-                outcomeUnverified = false,
+                awaitingReview = false,
             )
             is AgentOutcome.STEP_LIMIT -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.PAUSED,
                 step = steps, hasPendingApproval = false, needsPersonStep = false,
-                outcomeUnverified = false,
+                awaitingReview = false,
             )
             is AgentOutcome.FAMILY -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.NEEDS_FAMILY,
                 step = steps, hasPendingApproval = false, needsPersonStep = false,
-                outcomeUnverified = false,
+                awaitingReview = false,
             )
             // Reported as its own state: the task was not achieved, and showing "已完成" here
             // would be the most damaging kind of wrong answer for the person relying on it.
             is AgentOutcome.IMPOSSIBLE -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.CANNOT,
                 step = steps, hasPendingApproval = false, needsPersonStep = false,
-                outcomeUnverified = false,
+                awaitingReview = false,
             )
             // The person does this step themselves; the family is not involved.
             is AgentOutcome.NEEDS_PERSON -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.NEEDS_PERSON,
                 step = steps, hasPendingApproval = false, needsPersonStep = true,
-                outcomeUnverified = false,
+                awaitingReview = false,
             )
             // Waiting for an answer: the task is not finished, it is blocked on information.
             is AgentOutcome.ASKING -> mutableState.value = state.value.copy(
                 message = outcome.message, phase = TaskPhase.ASKING,
                 step = steps, hasPendingApproval = false, options = outcome.options,
-                needsPersonStep = false, outcomeUnverified = false,
+                needsPersonStep = false, awaitingReview = false,
             )
         }
         // Every ending is read out loud: the conclusion, the question, and the refusal alike. These
@@ -805,6 +1162,44 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         saveCurrentSession()
     }
 
+    /**
+     * One line per finished run into the local ledger.
+     *
+     * `COMPLETED` is recorded as `pending`, not `done`: on this phone the *real* outcome is what the
+     * elder confirms by tapping 这次办成了, and that is what [confirmTaskSuccess] appends. Every other
+     * ending is a failure signal a later candidate can point at as its baseline.
+     */
+    private fun recordRunEvidence(outcome: AgentOutcome, steps: Int) {
+        val goal = state.value.goal
+        if (goal.isBlank()) return
+        val family = SkillCatalog.familyOf(goal)
+        val verdict = when {
+            outcome is AgentOutcome.COMPLETED -> "Supported"
+            outcome is AgentOutcome.PAUSED && outcome.reason == PauseReason.OUTCOME_UNVERIFIED -> "Unverified"
+            else -> "Unsupported"
+        }
+        lastVerdict = verdict
+        val status = when (outcome) {
+            is AgentOutcome.COMPLETED -> "pending"
+            is AgentOutcome.PAUSED, is AgentOutcome.STEP_LIMIT, is AgentOutcome.STUCK -> "unverified"
+            is AgentOutcome.NEEDS_PERSON -> "needs_person"
+            else -> "not_done"
+        }
+        app.skills.recordRun(
+            RunEvidence(
+                runId = sessionId,
+                goalFamily = family,
+                apps = setOfNotNull(lastScreenApp),
+                outcome = status,
+                verdict = verdict,
+                steps = steps,
+                tokens = runPromptTokens + runCompletionTokens,
+                at = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.ROOT)
+                    .format(java.util.Date()),
+            ),
+        )
+    }
+
     fun answer(approved: Boolean) {
         confirmation?.complete(approved)
     }
@@ -812,14 +1207,31 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
     fun stop() {
         job?.cancel()
         confirmation?.cancel()
-        if (state.value.outcomeUnverified || state.value.goal.isBlank()) return
+        if (state.value.goal.isBlank()) return
         mutableState.value = state.value.copy(
             message = "已停下。需要时可以接着办。",
             phase = TaskPhase.PAUSED,
             hasPendingApproval = false,
             needsPersonStep = false,
-            outcomeUnverified = false,
+            awaitingReview = false,
         )
+        saveCurrentSession()
+    }
+
+    /**
+     * The elder looked at the screen and says the result is real. The task becomes done, but it does
+     * **not** become a candidate skill: only a result the local check could confirm is worth
+     * learning from, otherwise a hallucinated success would feed the skill loop.
+     */
+    fun confirmReviewedResult() {
+        if (!state.value.awaitingReview) return
+        mutableState.value = state.value.copy(
+            phase = TaskPhase.COMPLETED,
+            message = "好，这件事就按办好了记。",
+            awaitingReview = false,
+            awaitingSuccessConfirmation = false,
+        )
+        app.speaker.say("好，那就按您看到的为准。")
         saveCurrentSession()
     }
 
@@ -833,6 +1245,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         skillJob = null
         sessionId = newSessionId()
         loop = null
+        SkillCatalog.trial = null
         prefs.edit()
             .remove("goal")
             .putString(KEY_CURRENT_SESSION, sessionId)
@@ -852,8 +1265,18 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
         val text = spoken.trim().trimEnd('。', '，', '.', ',', '!', '！', '?', '？')
         if (text.count { it.isLetterOrDigit() } < 2) return
         val stopWords = setOf("停", "停下", "停下来", "别弄了", "算了", "不用了", "取消")
+        // A local utility question, not a task: answer it here instead of sending it to the planner.
+        if (state.value.goal.isBlank() && LAST_TASK_QUERY.matches(text)) {
+            val speech = lastTaskSpeech() ?: "刚才还没有办过事。"
+            app.speaker.say(speech)
+            Toast.makeText(app, speech, Toast.LENGTH_LONG).show()
+            return
+        }
         when {
-            stopWords.any { text == it || text.endsWith(it) } -> stop()
+            stopWords.any { text == it || text.endsWith(it) } -> {
+                stop()
+                return
+            }
             state.value.phase == TaskPhase.ASKING -> answerQuestion(text)
             state.value.goal.isNotBlank() -> {
                 // A task is already running: the person talking over it means "do this instead".
@@ -862,6 +1285,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
             }
             else -> start(text)
         }
+        onSpokenInstructionHandled?.invoke()
     }
 
     /**
@@ -953,7 +1377,12 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
 
     override fun requestHelp(goal: String, reason: String) {
         stop()
-        val context = "目标：$goal\n卡在：${reason.ifBlank { "说不清楚，需要人看一下" }}"
+        val page = ScreenAccessService.active?.snapshot()
+        val context = com.yinling.core.PrivacyFilter.redact(
+            "目标：$goal\n卡在：${reason.ifBlank { "说不清楚，需要人看一下" }}\n" +
+                "已尝试 ${state.value.step} 步；当前应用：${page?.app ?: "未知"}。\n" +
+                "任务尚未完成；家人接手不代表任务已办成。",
+        )
         val startedSession = sessionId
         if (server.isConfigured()) {
             // Report success only after the server accepted the event. An optimistic "already told
@@ -963,21 +1392,22 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
                 phase = TaskPhase.NEEDS_FAMILY,
             )
             scope.launch {
-                val ok = server.postEvent(
+                val receipt = server.postEvent(
                     kind = "help",
-                    title = "${server.elderName.ifBlank { "老人" }}需要人帮忙",
+                    title = "老人需要人帮忙",
                     body = reason.ifBlank { "需要人帮忙看一下" },
                     context = context,
                 )
                 if (sessionId != startedSession) return@launch
-                if (ok) {
+                if (receipt != null) {
                     mutableState.value = state.value.copy(
-                        message = "已经告诉家人了，他们会尽快联系您。",
+                        message = receipt.helpMessage,
                         phase = TaskPhase.NEEDS_FAMILY,
                     )
+                    app.speaker.say(receipt.helpMessage)
                 } else if (familyPhone.isNotBlank()) {
                     mutableState.value = state.value.copy(
-                        message = "服务器暂时联系不上，请在短信应用里点发送求助。",
+                        message = "求助没有登记成功。请在短信应用里点发送求助，或直接打电话。",
                         phase = TaskPhase.NEEDS_FAMILY,
                     )
                     smsHelp(goal, reason)
@@ -1008,7 +1438,7 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
     private fun smsHelp(goal: String, reason: String) {
         val phone = familyPhone
         if (phone.isBlank()) return
-        val body = "银龄专线求助：我想办“$goal”。目前卡在：$reason。请给我回电话。"
+        val body = "银龄智办求助：我想办“$goal”。目前卡在：$reason。请给我回电话。"
         app.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$phone")).apply {
             putExtra("sms_body", body)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1024,6 +1454,9 @@ class SessionController(private val app: HotlineApp) : FamilyGateway {
 
 
 private const val KEY_CURRENT_SESSION = "current_session_id"
+
+/** "刚才你做了什么？" / "刚才办了什么？": a local question, answered from the saved sessions. */
+private val LAST_TASK_QUERY = Regex(".*刚才.*(做了什么|办了什么|干了什么|做了啥|办了啥).*")
 
 private data class TapCalibrationTarget(
     val label: String,

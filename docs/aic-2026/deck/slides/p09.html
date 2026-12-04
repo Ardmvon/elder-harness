@@ -1,0 +1,17 @@
+<section class="slide" data-section="main" data-title="受控经验复用">
+  <div class="topline"><span class="eyebrow">08 / 机制四 · 经验先验证，再复用</span><span class="brand">银龄智办</span></div>
+  <h1 class="title">经验可以复用，<br>但不能未经验证就生效。</h1>
+  <p class="subtitle">不是“成功一次就学会”，而是把候选技巧与正式采用严格分开。</p>
+  <div class="content">
+    <div class="pipeline">
+      <article class="pipeline-step"><span class="section-number">01</span><h3>生成候选</h3><p>本轮支持＋本人确认<br>还需同类失败基线</p></article>
+      <article class="pipeline-step"><span class="section-number">02</span><h3>静态筛查</h3><p>格式、脱敏、安全约束<br>固定验证器白名单</p></article>
+      <article class="pipeline-step active"><span class="section-number">03</span><h3>独立验证</h3><p>绑定内容与完整契约<br>排除训练与基线运行</p></article>
+      <article class="pipeline-step active"><span class="section-number">04</span><h3>回归与遮蔽</h3><p>旧任务不退化<br>不向无关上下文泄漏</p></article>
+      <article class="pipeline-step"><span class="section-number">05</span><h3>人工采用</h3><p>不可变版本链<br>可退休、可验证回滚</p></article>
+    </div>
+    <div class="guard-rail"><div><h3>上线触发条件与评测一致</h3><p>应用 ＋ 任务族 ＋ 页面前提 requires，共同决定何时暴露技巧。</p></div><span class="pill">运行时已接入</span></div>
+    <div class="note warn"><strong>已实现的是准入与复用机制。</strong> 尚未测得候选技巧在真实留出任务上的泛化收益；不把机制存在写成“越用越聪明”。</div>
+  </div>
+  <div class="footer"><span class="src">实现：SkillGate / SkillValidation / SkillStore / SkillCatalog；门槛与独立报告约束见备份 19 页。</span><span class="pno">09</span></div>
+</section>

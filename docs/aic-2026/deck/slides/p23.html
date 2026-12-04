@@ -1,0 +1,15 @@
+<section class="slide white appendix" data-section="appendix" data-title="工程实现与回归">
+  <div class="topline"><span class="eyebrow">Q＆A / 真实代码与可重复检查</span><span class="brand">银龄智办</span></div>
+  <h1 class="title">不是用模拟器代替产品，而是把真实循环接入离线场景。</h1>
+  <div class="content">
+    <table class="data-table"><thead><tr><th>层次</th><th>实际实现</th><th>已核对的验证</th></tr></thead><tbody>
+      <tr><td><strong>core · Kotlin</strong></td><td>执行循环、工具语义、页面绑定、证据与技巧准入</td><td>233 项测试，26 个测试类</td></tr>
+      <tr><td><strong>app · Android</strong></td><td>无障碍控件／截图、语音、悬浮交互、会话与协作</td><td>历史真机案例；不据此宣称全适配</td></tr>
+      <tr><td><strong>harness · JVM＋HTTP</strong></td><td>真实 AgentLoop＋真实 CloudPlanner＋严格模拟服务</td><td>209 项断言；含分片流、失败与取消</td></tr>
+      <tr><td><strong>server · Python</strong></td><td>FastAPI＋SQLite；角色、回执、通知和语音代理</td><td>58 项服务端测试</td></tr>
+      <tr><td><strong>tasks · ADB＋操作者</strong></td><td>运行、独立真值、脱敏、来源清单与技巧回放</td><td>未知保持未知；历史来源不追补伪造</td></tr>
+    </tbody></table>
+    <div class="note">回归证明的是已定义场景下的行为。测试全绿，不替代多机型、真人独立使用、真实通知送达或技能收益验证。</div>
+  </div>
+  <div class="footer"><span class="src">工程数量来源：2026-10-17 本地验证记录。离线 harness 不调用付费模型；Android 构建使用 JDK 17。</span><span class="pno">23</span></div>
+</section>

@@ -40,6 +40,11 @@ data class ScreenSnapshot(
     val width: Int = 0,
     val height: Int = 0,
     val sensitive: Boolean = false,
+    val windowId: Int? = null,
+    /** Person-facing reason; app exclusion is distinct from a credential screen. */
+    val sensitiveReason: String = "",
+    /** Values read from Android settings, independently of the preview controls. */
+    val systemValues: Map<String, String> = emptyMap(),
 )
 
 data class ToolCall(
@@ -52,13 +57,35 @@ data class ToolCall(
     val y: Int = -1,
     val endX: Int = -1,
     val endY: Int = -1,
+    /** Normalised `l,t,w,h` for `zoom`, e.g. `"0.70,0.05,0.28,0.18"`. */
+    val region: String = "",
+    /**
+     * What the model says this action will change, in at most [EXPECTED_EFFECT_MAX_CHARS] characters.
+     *
+     * It is required for every action that touches the screen. Without it there is nothing to check
+     * the action against afterwards: the local layer can see *that* the pixels moved, but not whether
+     * they moved the way the step intended. It is never trusted as evidence of anything; it is the
+     * question the local three-way check answers.
+     */
+    val expectedEffect: String = "",
     // Bound by the loop from the observation that justified the call, never trusted from model output.
     val revision: String = "",
     /** Identity captured from the observation; used to reject stale ids after a page change. */
     val expected: String = "",
+    /** Local observation that justified the action; never populated from model arguments. */
+    val observedScreen: ScreenSnapshot? = null,
 )
 
-data class ScreenImage(val base64: String, val revision: String, val mimeType: String = "image/png")
+data class ScreenImage(
+    val base64: String,
+    val revision: String,
+    val mimeType: String = "image/png",
+    /**
+     * True when the frame came back blank because the page forbids capture (FLAG_SECURE). The pixels
+     * carry no information, so a protected frame is never evidence and never reaches the reviewer.
+     */
+    val protected: Boolean = false,
+)
 
 data class ToolResult(
     val success: Boolean,
@@ -66,7 +93,44 @@ data class ToolResult(
     val code: String = if (success) "ok" else "failed",
     val image: ScreenImage? = null,
     val screenChanged: Boolean? = null,
+    /**
+     * The local verdict on what this action did to the page, computed without a model call.
+     *
+     * [ActionEffect.UNKNOWN] means the local layer had no checkable before/after state. It is the honest default:
+     * an unverified step is not a successful one.
+     */
+    val effect: ActionEffect = ActionEffect.UNKNOWN,
+    /** The evidence behind [effect], phrased so it can be quoted back to the model verbatim. */
+    val effectDetail: String = "",
 )
+
+/**
+ * What one screen action did, as the local layer judged it.
+ *
+ * Top-level, not nested in [ToolResult], so the name says which of the two "effect" ideas in this
+ * package it is: [WorldEffect] (`OutcomeCheck.kt`) is the *business* consequence a completion claim
+ * asserts (SEND/PAY/…), while this is the *local* observation of what the last action did to the
+ * screen. Only observable platform state, not pixel motion, can confirm an effect.
+ */
+enum class ActionEffect {
+    /** The page changed and the declared expected text showed up where it was expected. */
+    APPLIED,
+
+    /** The page changed, but not in the way the step declared: something else moved. */
+    CHANGED_OTHER,
+
+    /** The page did not change at all: the action had no effect. */
+    NO_EFFECT,
+
+    /** The local layer could not judge (no before/after pixels and no usable page signal). */
+    UNKNOWN,
+}
+
+/** Longest accepted `expectedEffect`; longer ones are sent back for a rewrite. */
+const val EXPECTED_EFFECT_MAX_CHARS = 60
+
+/** The argument name the model uses to declare an action's expected effect. */
+const val EXPECTED_EFFECT_ARG = "expectedEffect"
 
 /**
  * The phone tools the model may use, in `AgentToolSpec` form.
@@ -78,22 +142,37 @@ object PhoneToolCatalog {
     private fun param(name: String, type: String, description: String, required: Boolean = true) =
         AgentToolSpec.ToolParam(name, type, description, required)
 
+    /**
+     * The one argument every screen-touching tool must declare.
+     *
+     * This prose is the whole mechanism: the schema is re-sent with every request, so it is the
+     * cheapest place to make the model state what it expects before it acts, and the local gate can
+     * then hold the action to its own words. The example is deliberately concrete — a vague
+     * "页面会变化" is not checkable, and models copy examples far more readily than rules.
+     */
+    private fun effectParam() = param(
+        EXPECTED_EFFECT_ARG, "string",
+        "必填。≤${EXPECTED_EFFECT_MAX_CHARS}字，写清这一步做完后你在页面上会看到什么，例如：" +
+            "expectedEffect: 表格日期范围变成 10月12日-10月18日。按钮或标题原文用「」括起。" +
+            "本地只核对新增的明确文字事实、同一输入框值或滑块值；页面变化本身不是成功，不可当成已发送或已付款。",
+    )
+
     val specs: List<AgentToolSpec> = listOf(
         // Descriptions are deliberately one line each: the fixed prefix is re-sent on every
         // request, so detail belongs in a skill loaded on demand, not here.
         AgentToolSpec(
             "tap_text", "点按文字唯一完全匹配的控件",
-            listOf(param("argument", "string", "控件上的文字")),
+            listOf(param("argument", "string", "控件上的文字"), effectParam()),
             needsApproval = true,
         ),
         AgentToolSpec(
             "click", "按控件编号点按（编号来自最近一次页面观察）",
-            listOf(param("target", "string", "如 e7")),
+            listOf(param("target", "string", "如 e7"), effectParam()),
             needsApproval = true,
         ),
         AgentToolSpec(
             "long_press", "长按控件编号打开菜单",
-            listOf(param("target", "string", "控件编号")),
+            listOf(param("target", "string", "控件编号"), effectParam()),
             needsApproval = true,
         ),
         AgentToolSpec(
@@ -101,6 +180,7 @@ object PhoneToolCatalog {
             listOf(
                 param("target", "string", "可输入控件编号"),
                 param("text", "string", "完整文本，最多2000字"),
+                effectParam(),
             ),
             needsApproval = true,
         ),
@@ -109,6 +189,7 @@ object PhoneToolCatalog {
             listOf(
                 param("target", "string", "可滚动容器编号"),
                 param("argument", "string", "up/down/left/right"),
+                effectParam(),
             ),
         ),
         AgentToolSpec(
@@ -119,6 +200,7 @@ object PhoneToolCatalog {
                 param("endX", "integer", "终点x"),
                 param("endY", "integer", "终点y"),
                 param("durationMs", "integer", "100..1500", required = false),
+                effectParam(),
             ),
             needsApproval = true,
         ),
@@ -127,17 +209,18 @@ object PhoneToolCatalog {
             listOf(
                 param("x", "number", "0..1，左上为0，尽量两位小数"),
                 param("y", "number", "0..1，左上为0，尽量两位小数"),
+                effectParam(),
             ),
             needsApproval = true,
         ),
         AgentToolSpec(
             "type_text", "向当前焦点输入框输入文字，不含空格",
-            listOf(param("text", "string", "要输入的文字")),
+            listOf(param("text", "string", "要输入的文字"), effectParam()),
             needsApproval = true,
         ),
         AgentToolSpec(
             "paste_text", "把文字写入剪贴板并粘贴到当前输入框",
-            listOf(param("text", "string", "要粘贴的文字")),
+            listOf(param("text", "string", "要粘贴的文字"), effectParam()),
             needsApproval = true,
         ),
         AgentToolSpec("back", "系统返回。"),
@@ -155,11 +238,33 @@ object PhoneToolCatalog {
             informational = true,
         ),
         AgentToolSpec(
+            "remember",
+            "长期记住老人明确要求记住的一句话（常用平台、偏好、地址等），只在老人说“记住…”时调用",
+            listOf(param("text", "string", "要记住的一句话，最多100字")),
+        ),
+        AgentToolSpec(
+            "forget",
+            "忘掉长期记忆：text 为关键词时删除包含它的记忆，留空则清空全部",
+            listOf(param("text", "string", "要忘掉的内容关键词；留空清空全部", required = false)),
+        ),
+        AgentToolSpec(
             "wait", "等待页面加载后重新观察",
             listOf(param("durationMs", "integer", "100..5000", required = false)),
         ),
         AgentToolSpec(
             "screenshot", "截取当前屏幕供你查看（需开启视觉模型）",
+            needsApproval = true,
+        ),
+        AgentToolSpec(
+            // The fourth rung of the escalation ladder. It answers the question a full screenshot
+            // cannot: "which exact control is this, on a page whose tree has no label for it".
+            "zoom", "放大一个区域重看：返回该区域内重新编号的候选控件与放大截图（需开启视觉模型）",
+            listOf(
+                param(
+                    "region", "string",
+                    "归一化的 左,上,宽,高，形如 0.70,0.05,0.28,0.18；宽和高都至少 0.15",
+                ),
+            ),
             needsApproval = true,
         ),
         AgentToolSpec(
@@ -188,7 +293,7 @@ object PhoneToolCatalog {
         specs.filter { visionEnabled || it.name !in VISION_ONLY }
 
     /** Tools that only make sense with a screenshot, i.e. on pages without an accessibility tree. */
-    private val VISION_ONLY = setOf("screenshot", "tap_xy", "type_text", "paste_text")
+    private val VISION_ONLY = PhoneTool.visionOnly
 
     /**
      * Renders a page as compact text for the model.
@@ -201,10 +306,11 @@ object PhoneToolCatalog {
         append("当前页面：").append(screen.app ?: "未知应用")
         if (screen.width > 0) append("（").append(screen.width).append('x').append(screen.height).append("）")
         if (screen.sensitive) {
-            append("  ⚠ 敏感页面：需要老人本人操作，页面内容已隐藏。")
+            append("  ⚠ ").append(screen.sensitiveReason.ifBlank { "敏感页面：需要老人本人操作，页面内容已隐藏。" })
             return@buildString
         }
         append('\n')
+        screen.systemValues.forEach { (key, value) -> appendLine("系统实际值：$key=$value") }
 
         // The keyboard is listed before the page and regardless of which branch the page takes: it
         // is up whenever the person is typing, and its candidate row is the one control the model
@@ -232,18 +338,30 @@ object PhoneToolCatalog {
 
         if (screen.elements.none { it.role != KEYBOARD_ROLE }) {
             append("没有读到任何控件。可以下滑看看，或返回桌面重新打开应用。\n")
-        } else if (unnamedLeaves(screen) >= GRAPHICAL_LEAF_THRESHOLD &&
-            screen.elements.none { it.isSlider || it.editable }
-        ) {
-            append("这一页有 ").append(unnamedLeaves(screen))
-            append(" 个没有文字的控件，内容多半在图像里（表格、图表、图片文字）。")
-            append("请直接用 screenshot 读图，不要逐个点进去探索：点进去会离开这一页，回来时常常已经不是同一页。\n")
-            append('\n')
         } else if (screen.elements.none { it.clickable || it.editable || it.longClickable || it.isSlider }) {
             // A page full of text with nothing to operate (often a WebView) invites blind tapping.
             append("这一页只有文字，没有可操作的控件。请返回上一层，或说明这里做不了。\n")
             append('\n')
         } else {
+            // Pages whose content is drawn rather than written (timetables, charts, images) used to
+            // take this branch and get ONLY the sentence below — every collected control was thrown
+            // away, including actionable leaves whose exact bounds were already known. On a real
+            // device that is what forced the model to guess a coordinate and press it ten times:
+            // it had a screenshot, but no id to click. The note is guidance, not a substitute for
+            // the list, so it is prepended and the listing below still runs.
+            if (unnamedLeaves(screen) >= GRAPHICAL_LEAF_THRESHOLD &&
+                screen.elements.none { it.isSlider || it.editable }
+            ) {
+                append("这一页有 ").append(unnamedLeaves(screen))
+                append(" 个没有文字的控件，内容多半在图像里（表格、图表、图片文字）。")
+                append("要读就直接读图；要操作优先按下面的编号点按（编号带 @x,y 位置），")
+                append("只有当目标不在下面时才用 tap_xy 按图上的 5% 网格点（给到 0.01 精度）。\n")
+                // Restated where blind taps actually happen, because the schema's example is easy to
+                // skim past on exactly the pages that invite coordinate guessing.
+                append("每个点按/滑动/输入都要带 expectedEffect，例如：")
+                append("expectedEffect: 表格日期范围变成 10月12日-10月18日。\n")
+                append('\n')
+            }
             // Never drop actionable elements in favour of decorative ones: the app's own
             // navigation bar sits at the very end of the accessibility tree, and truncating by
             // raw order used to hide it, which is how the model ended up guessing with swipes.
@@ -282,12 +400,34 @@ object PhoneToolCatalog {
                     if (unnamedShown >= MAX_UNNAMED) return@forEach
                     unnamedShown++
                 }
-                appendElement(element, unnamed)
+                appendElement(element, unnamed, screen.width, screen.height)
             }
 
-            val omitted = screen.elements.size - listed.size
-            if (omitted > 0) {
-                append("…另有 ").append(omitted).append(" 个没有标签的控件未列出（可能是布局容器）。\n")
+            val listedIds = listed.mapTo(HashSet()) { it.id }
+            val omitted = screen.elements.filterNot { it.id in listedIds }
+            if (omitted.isNotEmpty()) {
+                // What was left out decides what the model should do about it, so say which it is.
+                // Calling every omission "a label-less container" is how a page that was really a
+                // scrollable list read as a page that had nothing more on it: on the weather page the
+                // heading 多日天气预报 was listed while every date row under it was cut, and the model
+                // — told the rest was layout noise — answered with tomorrow's numbers it had never
+                // seen. "The list is cut, scroll" and "nothing here" must not look the same.
+                val droppedLabelled = omitted.count { it.text.isNotBlank() || it.description.isNotBlank() }
+                val droppedActionable = omitted.count { it.clickable || it.longClickable || it.editable }
+                when {
+                    droppedLabelled > 0 -> {
+                        append("…这一页还有 ").append(omitted.size).append(" 个控件没有列出，其中 ")
+                        append(droppedLabelled).append(" 个带文字。**下面还有内容，先 scroll 往下看**，")
+                        append("不要凭这一屏下结论，也不要用没有列出来的数字。\n")
+                    }
+                    droppedActionable > 0 -> {
+                        append("…另有 ").append(omitted.size).append(" 个控件未列出（其中 ")
+                        append(droppedActionable).append(" 个可操作）。需要时先 scroll 再看。\n")
+                    }
+                    else -> {
+                        append("…另有 ").append(omitted.size).append(" 个没有标签的控件未列出（可能是布局容器）。\n")
+                    }
+                }
             }
         }
 
@@ -304,7 +444,12 @@ object PhoneToolCatalog {
         append("（对老人说的每句话都必须用简体中文）")
     }
 
-    private fun StringBuilder.appendElement(element: ScreenElement, unnamed: Boolean = false) {
+    private fun StringBuilder.appendElement(
+        element: ScreenElement,
+        unnamed: Boolean = false,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
+    ) {
         val label = element.text.ifBlank { element.description }
         if (label.isBlank() && !element.editable && !element.scrollable && !element.isSlider && !unnamed) return
         append("[").append(element.id).append("] ")
@@ -319,6 +464,15 @@ object PhoneToolCatalog {
         }
         if (unnamed) {
             append(" [可操作] 位置").append(boundsText(element.bounds))
+            // Also give the normalised centre: tap_xy takes 0..1, so a raw pixel rectangle forces
+            // the model to convert — one more step that can go wrong on exactly the pages where
+            // there is no label to fall back on.
+            val bounds = element.bounds
+            if (bounds.size == 4 && screenWidth > 0 && screenHeight > 0) {
+                val centreX = (bounds[0] + bounds[2]) / 2f / screenWidth
+                val centreY = (bounds[1] + bounds[3]) / 2f / screenHeight
+                append(" @%.2f,%.2f".format(centreX, centreY))
+            }
             if (!element.enabled) append(" [已禁用]")
             append('\n')
             return
@@ -387,4 +541,48 @@ object PhoneToolCatalog {
 
     /** Enough to cover a phone screen with room for off-screen list items. */
     private const val MAX_ELEMENTS = 140
+}
+
+/**
+ * The bounded escalation ladder of mechanism B.
+ *
+ * The order is not aesthetic: gestures are far more robust than exact coordinate presses on the
+ * drawn pages this app meets (measured 44% for `click` against 68–81% for scroll/swipe), so a swipe
+ * is tried *before* a label tap. Each rung is allowed once per anchor; after that the run must hand
+ * the step back rather than press the same thing a third time.
+ */
+object EscalationLadder {
+    /** Rungs in order. `null` for a tool that is not on the ladder at all. */
+    fun rungOf(tool: String): Int? = when (tool) {
+        "click", "tap_xy", "tap" -> 1
+        "swipe", "scroll" -> 2
+        "tap_text", "long_press" -> 3
+        "zoom" -> 4
+        "handoff", "ask_person" -> 5
+        else -> null
+    }
+
+    val RUNG_NAMES = listOf(
+        "click（按控件编号精确点按）",
+        "swipe/scroll（换手势：上下或左右滑，翻页可以先横向 swipe）",
+        "tap_text（改成按文字点按）",
+        "zoom（把这块区域放大重看，再按里面的编号点）",
+        "ask_person / handoff（把这一步交回本人或家人）",
+    )
+
+    /** The name of a rung, 1-based; empty when the index is out of range. */
+    fun rungName(rung: Int): String = RUNG_NAMES.getOrNull(rung - 1).orEmpty()
+
+    /**
+     * The next rung to suggest, given the rungs already spent on this anchor.
+     *
+     * Returns null when nothing is left, which is the signal to hand the step back: the ladder is
+     * bounded on purpose, because "try something else" without an end is how a run spends forty steps
+     * on one control.
+     */
+    fun nextRung(spent: Set<Int>, from: Int): Int? {
+        for (rung in (from + 1)..RUNG_NAMES.size) if (rung !in spent) return rung
+        for (rung in 1 until from) if (rung !in spent) return rung
+        return null
+    }
 }

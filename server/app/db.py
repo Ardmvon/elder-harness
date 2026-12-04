@@ -18,6 +18,7 @@ from typing import Any, Iterator
 DB_PATH = os.environ.get("HOTLINE_DB", os.path.join(os.path.dirname(__file__), "..", "hotline.db"))
 # A pairing code is a setup secret, not a permanent password. The phone can always re-pair.
 PAIR_CODE_TTL_SECONDS = int(os.environ.get("HOTLINE_PAIR_TTL_SECONDS", "3600"))
+SESSION_TTL_SECONDS = max(60, int(os.environ.get("HOTLINE_SESSION_TTL_SECONDS", "2592000")))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -70,6 +71,13 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS events_device_idx ON events (device_id, id);
+CREATE TABLE IF NOT EXISTS quotas (
+    subject TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    used INTEGER NOT NULL,
+    PRIMARY KEY (subject, bucket)
+);
 """
 
 
@@ -103,6 +111,12 @@ def init(path: str | None = None) -> None:
                 "UPDATE devices SET pair_code_expires_at = created_at + ?",
                 (PAIR_CODE_TTL_SECONDS,),
             )
+        if "pair_code_role" not in device_columns:
+            # Databases from before roles were bound to the invite: every existing code was a
+            # family invite, because that was the only thing the join form offered.
+            connection.execute(
+                "ALTER TABLE devices ADD COLUMN pair_code_role TEXT NOT NULL DEFAULT 'family'"
+            )
 
 
 @contextmanager
@@ -120,9 +134,11 @@ def new_token() -> str:
 
 
 def new_pair_code() -> str:
-    # Short enough to read off the elder's phone and type into a browser once.
+    # Read off the elder's phone and typed into a browser once. Eight characters over this alphabet
+    # is about 40 bits; six was about 30, which is guessable inside a one-hour window by anyone who
+    # can reach the join page. Length is cheap, and it is still short enough to read aloud.
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    return "".join(secrets.choice(alphabet) for _ in range(6))
+    return "".join(secrets.choice(alphabet) for _ in range(8))
 
 
 def create_device(elder_name: str) -> dict[str, Any]:
@@ -149,6 +165,17 @@ def device_by_token(token: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def device_by_id(device_id: int) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def update_device_name(device_id: int, name: str) -> None:
+    with db() as connection:
+        connection.execute("UPDATE devices SET elder_name = ? WHERE id = ?", (name, device_id))
+
+
 def device_by_pair_code(code: str) -> dict[str, Any] | None:
     with db() as connection:
         row = connection.execute(
@@ -156,6 +183,30 @@ def device_by_pair_code(code: str) -> dict[str, Any] | None:
             (code.strip().upper(), time.time()),
         ).fetchone()
         return dict(row) if row else None
+
+
+def rotate_pair_code(device_id: int, role: str) -> dict[str, Any]:
+    """Issue a fresh invite code for one role, invalidating the previous one.
+
+    The role lives on the invite, not on the join form. Whoever holds the code can join, but only
+    as the role the person who handed out the code chose — a joiner can no longer promote
+    themselves to 家人 and read the elder's private context, or leave them a message that the
+    phone reads aloud as "家人留言".
+    """
+    with db() as connection:
+        for _ in range(5):
+            code = new_pair_code()
+            try:
+                connection.execute(
+                    "UPDATE devices SET pair_code = ?, pair_code_role = ?, pair_code_expires_at = ? "
+                    "WHERE id = ?",
+                    (code, role, time.time() + PAIR_CODE_TTL_SECONDS, device_id),
+                )
+            except sqlite3.IntegrityError:
+                continue
+            row = connection.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+            return dict(row)
+    raise RuntimeError("could not allocate a pairing code")
 
 
 def touch_device(device_id: int, note: str = "") -> None:
@@ -187,6 +238,7 @@ def add_circle_member(device_id: int, name: str, phone: str, role: str) -> dict[
 def create_session(circle_id: int) -> str:
     token = new_token()
     with db() as connection:
+        connection.execute("DELETE FROM sessions WHERE created_at <= ?", (time.time() - SESSION_TTL_SECONDS,))
         connection.execute(
             "INSERT INTO sessions (token, circle_id, created_at) VALUES (?,?,?)",
             (token, circle_id, time.time()),
@@ -194,15 +246,59 @@ def create_session(circle_id: int) -> str:
     return token
 
 
+def delete_session(token: str) -> None:
+    with db() as connection:
+        connection.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
+
 def session_member(token: str) -> dict[str, Any] | None:
     with db() as connection:
         row = connection.execute(
             "SELECT c.*, d.elder_name, d.id AS device_id, d.last_seen_at, d.last_seen_note, "
             "d.pair_code FROM sessions s JOIN circle c ON c.id = s.circle_id "
-            "JOIN devices d ON d.id = c.device_id WHERE s.token = ?",
-            (token,),
+            "JOIN devices d ON d.id = c.device_id WHERE s.token = ? AND s.created_at > ?",
+            (token, time.time() - SESSION_TTL_SECONDS),
         ).fetchone()
         return dict(row) if row else None
+
+
+def consume_quota(subject: str, bucket: str, limit: int, window_seconds: int, cost: int = 1) -> bool:
+    if limit <= 0 or cost <= 0:
+        return False
+    now = int(time.time())
+    window = now // window_seconds * window_seconds
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM quotas WHERE window_start < ?", (now - 172800,))
+        row = connection.execute("SELECT used, window_start FROM quotas WHERE subject=? AND bucket=?", (subject, bucket)).fetchone()
+        used = row["used"] if row and row["window_start"] == window else 0
+        if used + cost > limit:
+            return False
+        connection.execute(
+            "INSERT INTO quotas VALUES (?,?,?,?) ON CONFLICT(subject,bucket) DO UPDATE SET window_start=excluded.window_start, used=excluded.used",
+            (subject, bucket, window, used + cost),
+        )
+        return True
+
+
+def revoke_member(device_id: int, member_id: int) -> bool:
+    with db() as connection:
+        member = connection.execute("SELECT id FROM circle WHERE id=? AND device_id=?", (member_id, device_id)).fetchone()
+        if not member:
+            return False
+        connection.execute("DELETE FROM sessions WHERE circle_id=?", (member_id,))
+        connection.execute("UPDATE events SET created_by=NULL WHERE created_by=?", (member_id,))
+        connection.execute("UPDATE events SET claimed_by=NULL, claimed_at=NULL, status='new' WHERE claimed_by=? AND status='claimed'", (member_id,))
+        connection.execute("UPDATE events SET claimed_by=NULL WHERE claimed_by=?", (member_id,))
+        connection.execute("DELETE FROM circle WHERE id=?", (member_id,))
+        return True
+
+
+def rotate_device_token(device_id: int) -> str:
+    token = new_token()
+    with db() as connection:
+        connection.execute("UPDATE devices SET token=? WHERE id=?", (token, device_id))
+    return token
 
 
 def add_event(
@@ -230,6 +326,16 @@ def events_for(device_id: int, limit: int = 50) -> list[dict[str, Any]]:
         rows = connection.execute(
             "SELECT * FROM events WHERE device_id = ? ORDER BY id DESC LIMIT ?",
             (device_id, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def open_requests_for(device_id: int) -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM events WHERE device_id = ? AND kind IN ('help', 'alert') "
+            "AND status IN ('new', 'claimed') ORDER BY id DESC",
+            (device_id,),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -276,12 +382,20 @@ def acknowledge_events(device_id: int, event_ids: list[int], read: bool = False)
     return acked
 
 
-def claim_event(event_id: int, circle_id: int, device_id: int) -> dict[str, Any] | None:
+def claim_event(
+    event_id: int,
+    circle_id: int,
+    device_id: int,
+    allowed_kinds: tuple[str, ...] = ("help", "alert"),
+) -> dict[str, Any] | None:
+    if not allowed_kinds:
+        return None
+    placeholders = ",".join("?" for kind in allowed_kinds)
     with db() as connection:
         cursor = connection.execute(
             "UPDATE events SET status = 'claimed', claimed_by = ?, claimed_at = ? "
-            "WHERE id = ? AND device_id = ? AND kind IN ('help', 'alert') AND status = 'new'",
-            (circle_id, time.time(), event_id, device_id),
+            f"WHERE id = ? AND device_id = ? AND kind IN ({placeholders}) AND status = 'new'",
+            (circle_id, time.time(), event_id, device_id, *allowed_kinds),
         )
         if cursor.rowcount == 0:
             # Someone else already claimed it, or it is not a help/alert. Returning None is what

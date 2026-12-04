@@ -1,65 +1,77 @@
-// Easing and timing. Shared because the smooth01 bug (see below) cost an hour and
-// would cost it again in every shot that grew its own copy.
+// Easing and timing. Every function here is pure in t — nothing accumulates.
 //
-// Two layers live here:
-//   1. the original ramps (smooth01 / easeInOut / easeOut / spring), kept because
-//      half the film is written against them, and
-//   2. the motion vocabulary shots 2-3 are now built on: a real cubic-bezier solver
-//      (so the film can use the same curves as CSS/After Effects), an "arrive and
-//      settle" spring, and a decaying impulse for reaction beats.
-//
-// The rule from stage.js still holds: every function here is pure in t. Nothing
-// accumulates, so the same second of the film is the same frame on every machine.
+// That purity is load-bearing: 14400 frames get rendered by 8 workers at
+// arbitrary times, so "the same second of the film" must produce the same
+// pixels no matter who renders it or in what order.
 
 /**
- * Ramp 0 -> 1 over `dur` seconds from `start`. Negative `dur` runs backwards.
+ * Ramp 0 -> 1 over `dur` seconds starting at `start`. Negative `dur` runs
+ * backwards.
  *
- * The clamp must happen BEFORE the cubic. `x*x*(3-2x)` is only a smoothstep on
- * [0,1]; past 1 it dives sharply negative, and clamping the *result* turns
- * "past the end of the ramp" into 0 instead of 1. That is exactly how shot 1
- * first rendered as a bare background.
+ * The clamp has to happen BEFORE the cubic. `x*x*(3-2x)` is only a smoothstep
+ * on [0,1]; past 1 it dives sharply back down, so clamping the *result* turns
+ * "past the end of the ramp" into 0 instead of 1.
  */
 export function smooth01(t, start, dur) {
   if (dur === 0) return t >= start ? 1 : 0
   const raw = dur > 0 ? (t - start) / dur : 1 - (t - start) / -dur
-  const x = Math.max(0, Math.min(1, raw))
-  return x * x * (3 - 2 * x)
+  return smoothstep01(raw)
 }
 
-/** Smoothstep on an already-normalised value. */
 export function smoothstep01(x) {
-  const c = Math.max(0, Math.min(1, x))
+  const c = clamp01(x)
   return c * c * (3 - 2 * c)
 }
 
+export function clamp01(x) {
+  return x < 0 ? 0 : x > 1 ? 1 : x
+}
+
+export function clamp(x, a, b) {
+  return x < a ? a : x > b ? b : x
+}
+
+export function lerp(a, b, k) {
+  return a + (b - a) * k
+}
+
 export function easeInOut(x) {
-  const c = Math.max(0, Math.min(1, x))
+  const c = clamp01(x)
   return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2
 }
 
 export function easeOut(x) {
-  const c = Math.max(0, Math.min(1, x))
-  return 1 - Math.pow(1 - c, 3)
+  return 1 - Math.pow(1 - clamp01(x), 3)
 }
 
-/** Overdamped spring, for things that should settle rather than stop. */
+export function easeIn(x) {
+  const c = clamp01(x)
+  return c * c * c
+}
+
+/** A pulse that rises and falls once across [start, start+dur]. */
+export function pulse(t, start, dur) {
+  const x = clamp01((t - start) / dur)
+  return Math.sin(x * Math.PI)
+}
+
+/** Overdamped spring: settles rather than stopping. */
 export function spring(t, damping = 6, freq = 12) {
   if (t <= 0) return 0
   return 1 - Math.exp(-damping * t) * Math.cos(freq * t)
 }
 
 // ---------------------------------------------------------------------------
-// Apple-style motion vocabulary
+// Motion curves
 // ---------------------------------------------------------------------------
 
 /**
- * A CSS cubic-bezier, as a JS function. Solved with Newton-Raphson plus a
- * bisection fallback, so it is exact for the handful of curves we use and never
- * produces the NaN that a naive polynomial solve does at the flat ends.
+ * A CSS cubic-bezier as a JS function, solved with Newton-Raphson plus a
+ * bisection fallback so the flat ends never produce NaN.
  *
- * These curves are the whole difference between "an object moved" and "an object
- * arrived": a long decelerating tail reads as weight, a linear ramp reads as a
- * slideshow.
+ * These curves are the difference between "an object moved" and "an object
+ * arrived". A long decelerating tail reads as weight; a linear ramp reads as
+ * a slideshow.
  */
 export function cubicBezier(x1, y1, x2, y2) {
   const cx = 3 * x1
@@ -74,69 +86,68 @@ export function cubicBezier(x1, y1, x2, y2) {
   const dfx = (t) => (3 * ax * t + 2 * bx) * t + cx
 
   return (x) => {
-    const target = Math.max(0, Math.min(1, x))
+    const target = clamp01(x)
     if (target === 0 || target === 1) return target
-    // Newton first: it converges in 2-3 steps for a well-formed curve.
     let t = target
     for (let i = 0; i < 6; i++) {
       const err = fx(t) - target
-      if (Math.abs(err) < 1e-6) break
+      if (Math.abs(err) < 1e-6) return fy(t)
       const d = dfx(t)
       if (Math.abs(d) < 1e-6) break
       t -= err / d
+      if (t < 0 || t > 1) break
     }
-    // Bisection fallback if Newton wandered off.
-    if (t < 0 || t > 1) {
-      let lo = 0, hi = 1
-      t = target
-      for (let i = 0; i < 24; i++) {
-        t = (lo + hi) / 2
-        if (fx(t) < target) lo = t; else hi = t
-      }
+    let lo = 0
+    let hi = 1
+    t = target
+    for (let i = 0; i < 24; i++) {
+      const err = fx(t) - target
+      if (Math.abs(err) < 1e-6) break
+      if (err > 0) hi = t
+      else lo = t
+      t = (lo + hi) / 2
     }
     return fy(t)
   }
 }
 
+// The three curves the film is actually built on. Named for feel, not for math,
+// so a shot says `EASE.exit` instead of `cubicBezier(0.16, 1, 0.3, 1)`.
 export const EASE = {
-  /** Fast, confident start; long soft landing. The default for entrances. */
-  out: cubicBezier(0.16, 1.0, 0.30, 1.0),
-  /** Symmetric, calm. For camera moves and anything that must feel weightless. */
-  inOut: cubicBezier(0.65, 0.0, 0.35, 1.0),
-  /** Material-ish standard curve. For state changes that carry information. */
-  standard: cubicBezier(0.40, 0.0, 0.20, 1.0),
-  /** A gentle overshoot on the way out. For things that arrive with energy. */
-  back: cubicBezier(0.34, 1.56, 0.64, 1.0),
-  /** Accelerating. Only for exits. */
-  in: cubicBezier(0.55, 0.0, 1.0, 0.45),
+  /** Long deceleration tail. Entrances, arrivals, anything with weight. */
+  exit: cubicBezier(0.16, 1, 0.3, 1),
+  /** Symmetric. Camera moves, traversals, cross-space travel. */
+  inOut: cubicBezier(0.65, 0, 0.35, 1),
+  /** Slow start, hard finish. Departures, dismissals, things being taken away. */
+  entry: cubicBezier(0.7, 0, 0.84, 0),
+  /** Gentle overshoot. Buttons, confirmations, anything the hand touched. */
+  overshoot: cubicBezier(0.34, 1.56, 0.64, 1),
+  /** Long, flat middle. For the slow drift under a text hold. */
+  drift: cubicBezier(0.4, 0, 0.6, 1),
 }
 
-/** Eased 0 -> 1 ramp from `start` over `dur`. */
-export function ramp(t, start, dur, ease = EASE.out) {
-  if (dur === 0) return t >= start ? 1 : 0
-  return ease(Math.max(0, Math.min(1, (t - start) / dur)))
-}
-
-/**
- * Arrive-and-settle: 0 at t<=0, then overshoots 1 and rings down to it.
- * Use for a device landing, a card dropping in, a button releasing.
- */
-export function settle(t, { decay = 8.5, freq = 15 } = {}) {
-  if (t <= 0) return 0
-  return 1 - Math.exp(-decay * t) * Math.cos(freq * t)
+/** Ramp using a named curve. */
+export function ramp(t, start, dur, curve = EASE.inOut) {
+  return curve(clamp01((t - start) / dur))
 }
 
 /**
- * A decaying oscillation that starts at 0. Use for reaction beats: a flinch at
- * the interruption, a knock as something lands. Unlike a random shake it is
- * deterministic and has a definite end.
+ * Trapezoid: 0 outside, 1 inside, eased at both ends. This is how almost every
+ * element in the film appears and disappears.
  */
-export function impulse(t, { decay = 7, freq = 13 } = {}) {
-  if (t <= 0) return 0
-  return Math.exp(-decay * t) * Math.sin(freq * t)
+export function window01(t, start, end, fadeIn = 0.6, fadeOut = 0.6) {
+  const inK = fadeIn <= 0 ? (t >= start ? 1 : 0) : EASE.exit(clamp01((t - start) / fadeIn))
+  const outK = fadeOut <= 0 ? (t <= end ? 1 : 0) : EASE.entry(clamp01((end - t) / fadeOut))
+  return Math.min(inK, outK)
 }
 
-/** Delayed visibility for a staggered list: the i-th of n items, `each` apart. */
-export function stagger(i, each, from = 0) {
-  return from + i * each
+/** Deterministic per-index pseudo-random in [0,1). Index-stable across workers. */
+export function hash01(n) {
+  let x = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b)
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35)
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296
+}
+
+export function hash11(n, salt = 0) {
+  return hash01(n * 1523 + salt * 7919)
 }

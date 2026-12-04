@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -24,7 +25,6 @@ import com.yinling.core.ScreenImage
 import com.yinling.core.ScreenSnapshot
 import com.yinling.core.ToolCall
 import com.yinling.core.ToolResult
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,25 +56,19 @@ class ScreenAccessService : AccessibilityService() {
         /** Above this, upload time matters more than fine detail; fall back to lossy. */
         private const val MODEL_IMAGE_MAX_BYTES = 700_000
 
+        /** Sampled colour buckets above which a page is treated as photographic rather than flat UI. */
+        private const val PHOTO_COLOR_LIMIT = 256
+
         /** Throttle so accessibility traffic does not turn into a prefs write storm. */
         private const val ACTIVITY_NOTE_INTERVAL_MS = 60_000L
         @Volatile
         private var lastActivityNoteAt = 0L
-
-        /** Size of the newest screenshot as the model sees it, for tap_xy accuracy checks. */
-        @Volatile
-        var lastScreenshotSize: Pair<Int, Int>? = null
-            private set
 
         /** One-line summary of what the tree offered versus what we kept. Diagnostic only. */
         @Volatile
         var lastTreeCensus: String? = null
             private set
 
-        /** Newest screenshot, for the developer log. Purely diagnostic. */
-        @Volatile
-        var lastScreenshot: ByteArray? = null
-            private set
         var active: ScreenAccessService? = null
             private set
 
@@ -213,7 +207,18 @@ class ScreenAccessService : AccessibilityService() {
                 "$kind:${window.title}:a=${window.isActive}:nodes=$nodes"
             },
         )
-        val root = active?.root ?: rootInActiveWindow
+        // Which window to read. `isActive` is not enough: during a page transition the outgoing
+        // window can still be the active one, and on the real device that meant a WebView in the
+        // background browser was read while 显示与亮度 was opening. The browser had a password field
+        // in it, so the *foreground* page was reported as 涉及身份或支付验证 and the action that was
+        // about to run on it was handed back to the person for no reason.
+        //
+        // A focused application window is the page the person is actually looking at, so prefer that
+        // and only fall back to the active one.
+        val focusedApp = windows.firstOrNull {
+            it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        }
+        val root = focusedApp?.root ?: active?.root ?: rootInActiveWindow
         val metrics = resources.displayMetrics
         val width = metrics.widthPixels
         val height = metrics.heightPixels
@@ -230,6 +235,9 @@ class ScreenAccessService : AccessibilityService() {
         var invisible = 0
         var filteredNoText = 0
         var filteredWithText = 0
+        var hiddenUnderInvisible = 0
+        /** Password fields seen in another window: counted, never used to condemn this page. */
+        var foreignPasswordFields = 0
         val droppedRoles = HashMap<String, Int>()
 
         /**
@@ -238,20 +246,34 @@ class ScreenAccessService : AccessibilityService() {
          * and it moves whenever the app inserts a node. The parent map keeps the ability to walk
          * up to a clickable ancestor. Ids are only meaningful for one revision.
          */
-        fun visit(node: AccessibilityNodeInfo, id: String, parent: String?, depth: Int, fromKeyboard: Boolean = false) {
+        fun visit(node: AccessibilityNodeInfo, id: String, parent: String?, depth: Int, fromKeyboard: Boolean = false, underInvisible: Boolean = false) {
             if (depth > 24 || nodes.size >= 800) { node.recycle(); return }
             visited++
             nodes[id] = node
             if (parent != null) parents[id] = parent
-            val bounds = Rect().also(node::getBoundsInScreen)
-            // Keyboard nodes live in a window that is not the active one, so the system often reports
-            // them as not visible even while they are on screen. Their bounds are still real, so
-            // accept them there; on the app's own window keep insisting on visibility.
-            val shown = !bounds.isEmpty && (node.isVisibleToUser || fromKeyboard)
+            // Visibility is asked first: a node that is not on screen needs neither its bounds nor any
+            // of its text, and reading those properties is what made one snapshot take ~3 seconds on a
+            // busy page. Only the *structure* is still walked, because a visible control under an
+            // invisible container does happen — pruning the subtree would drop real elements.
+            // The keyboard is the one window the system reports as invisible while it is on screen, so
+            // its nodes are taken as visible outright.
+            val visibleToUser = fromKeyboard || node.isVisibleToUser
+            val bounds = if (visibleToUser) Rect().also(node::getBoundsInScreen) else Rect()
+            val shown = visibleToUser && !bounds.isEmpty
             if (shown) {
                 if (node.isPassword && !fromKeyboard) {
-                    sensitiveReason = "密码框 role=${node.className?.toString()?.substringAfterLast('.')}"
-                    sensitive = true
+                    // Only a password field belonging to the page being read makes *that page*
+                    // sensitive. A field inside another window on screen (a WebView left open in the
+                    // browser, a password manager popup) is not evidence about this app, and letting
+                    // it quarantine the whole page is how 显示与亮度 once came back as
+                    // 涉及身份或支付验证.
+                    val owner = node.packageName?.toString()
+                    if (owner == null || owner == root.packageName?.toString()) {
+                        sensitive = true
+                        sensitiveReason = "密码框 role=${node.className?.toString()?.substringAfterLast('.')}"
+                    } else {
+                        foreignPasswordFields++
+                    }
                 }
                 val text = if (node.isPassword) "" else node.text?.toString().orEmpty().take(300)
                 val description = if (node.isPassword) "" else node.contentDescription?.toString().orEmpty().take(300)
@@ -268,6 +290,9 @@ class ScreenAccessService : AccessibilityService() {
                     if (text.isNotBlank() || description.isNotBlank()) filteredWithText++ else filteredNoText++
                 }
                 if (interesting) {
+                    // Measured, not assumed: a control that is itself visible but hangs under an
+                    // invisible parent is the only thing pruning invisible subtrees would lose.
+                    if (underInvisible) hiddenUnderInvisible++
                     elements += ScreenElement(id, text, description,
                         if (fromKeyboard) KEYBOARD_ROLE
                         else node.className?.toString().orEmpty().substringAfterLast('.'),
@@ -279,13 +304,15 @@ class ScreenAccessService : AccessibilityService() {
                 }
             } else {
                 invisible++
+                // Nothing below an invisible leaf can be shown, so the walk stops here.
+                if (node.childCount == 0) return
             }
             for (i in 0 until node.childCount) {
                 // Keep the keyboard's own prefix and flag all the way down: children used to come
                 // back as ordinary page elements (and were then checked for sensitive words), so the
                 // candidate row the model needed was never listed as a keyboard control at all.
                 val prefix = if (fromKeyboard) "k" else "e"
-                node.getChild(i)?.let { visit(it, "$prefix${nodes.size}", id, depth + 1, fromKeyboard) }
+                node.getChild(i)?.let { visit(it, "$prefix${nodes.size}", id, depth + 1, fromKeyboard, underInvisible || !shown) }
             }
         }
         visit(root, "e0", null, 0)
@@ -305,6 +332,26 @@ class ScreenAccessService : AccessibilityService() {
                 }
                 LoopLog.event("[ime] 节点=$visitedBefore→$visited 收录=${elements.size - before} 样本=[$added]")
             }
+        val ancestry = elements.associate { element ->
+            element.id to generateSequence(element.parentId) { parents[it] }.take(24).toSet()
+        }
+        elements.indices.forEach { index ->
+            val slider = elements[index]
+            if (slider.isSlider && slider.description.isBlank()) {
+                for (group in ancestry[slider.id].orEmpty()) {
+                    val siblings = elements.filter { element ->
+                        group in ancestry[element.id].orEmpty()
+                    }
+                    if (siblings.count { it.isSlider } != 1) break
+                    val label = siblings.map { it.text.trim() }
+                        .filter { it in ManualActionPolicy.displaySliderLabels }.distinct().singleOrNull()
+                    if (label != null) {
+                        elements[index] = slider.copy(description = label)
+                        break
+                    }
+                }
+            }
+        }
         val labels = elements.flatMap { listOf(it.text, it.description) }.filter(String::isNotBlank).distinct()
         // Page-level sensitivity needs strong evidence. Scanning every visible string made a news
         // banner ("关于铁路收款方变更的公告") mark the whole 12306 home page as sensitive, which
@@ -324,18 +371,22 @@ class ScreenAccessService : AccessibilityService() {
         if (sensitive) {
             LoopLog.event(
                 "[sensitive] $sensitiveReason ｜ 窗口=${root.packageName} " +
-                    "元素=${elements.size} 可见节点=$visited",
+                    "元素=${elements.size} 可见节点=$visited 外窗口密码框=$foreignPasswordFields",
             )
         }
         val topDropped = droppedRoles.entries.sortedByDescending { it.value }.take(4)
             .joinToString(",") { "${it.key}:${it.value}" }
         lastTreeCensus = "visited=$visited invisible=$invisible collected=${elements.size} " +
+            "underInvisible=$hiddenUnderInvisible " +
             "filteredNoText=$filteredNoText filteredWithText=$filteredWithText dropped=[$topDropped]"
         val signature = "${root.windowId}:${root.packageName}:$width:$height:$sensitive:$elements"
         val revision = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return Page(ScreenSnapshot(root.packageName?.toString(), labels.take(200), revision = revision,
-            elements = elements.take(250), width = width, height = height, sensitive = sensitive), nodes, parents)
+        val observed = ScreenSnapshot(root.packageName?.toString(), labels.take(200), revision = revision,
+            elements = elements.take(250), width = width, height = height, sensitive = sensitive,
+            windowId = root.windowId,
+            sensitiveReason = if (sensitive) "当前页面涉及密码、身份或支付验证，请您自己操作，完成后按继续。" else "")
+        return Page(com.yinling.core.PrivacyFilter.screen(observed, (application as HotlineApp).session.excludedApps), nodes, parents)
     }
 
     fun snapshot(): ScreenSnapshot = readPage().use { it.screen }
@@ -343,9 +394,9 @@ class ScreenAccessService : AccessibilityService() {
     private fun failure(code: String, message: String) = ToolResult(false, message, code)
 
     /** Re-observe immediately before dispatch. Approval never authorizes a different page. */
-    suspend fun perform(call: ToolCall): ToolResult = readPage().use { page ->
+    suspend fun perform(proposed: ToolCall): ToolResult = readPage().use { page ->
         val screen = page.screen
-        val staleRevision = call.revision.isBlank() || call.revision != screen.revision
+        var call = proposed
         if (call.name in setOf("back", "home", "recents")) {
             val action = when (call.name) {
                 "home" -> GLOBAL_ACTION_HOME
@@ -360,18 +411,19 @@ class ScreenAccessService : AccessibilityService() {
         if (screen.sensitive) {
             return failure(
                 "requires_user",
-                if (call.name == "screenshot") {
+                screen.sensitiveReason.ifBlank { if (call.name == "screenshot") {
                     "这一页涉及密码或验证码，我不能把它的画面发出去，也操作不了。请您自己完成这一步。"
                 } else {
                     "这一页是身份或支付验证，得您自己来。做完按下面的按钮，我接着办。"
-                },
+                } },
             )
         }
-        if (call.name in setOf("tap", "swipe", "click", "tap_text", "long_press", "input_text", "set_slider") &&
-            staleRevision
-        ) {
-            return failure("stale_screen", "页面已变化，请重新观察后再操作。")
-        }
+        call = com.yinling.core.ScreenActionGuard.rebind(call, screen)
+            ?: return failure("stale_screen", "操作目标已变化，请重新观察后再操作。")
+        com.yinling.core.ManualActionPolicy.checkScreen(
+            com.yinling.core.ToolInvocation("platform", call.name, mapOf("target" to call.target, "argument" to call.argument)),
+            screen,
+        )?.let { return it }
         // Coordinate tapping exists for pages that expose no accessibility tree (WeChat and
         // friends), where there is nothing to look up by node at all.
         if (call.name == "tap") {
@@ -533,12 +585,60 @@ class ScreenAccessService : AccessibilityService() {
         return null
     }
 
+    /**
+     * The text field that currently owns input focus, looked up across every window.
+     *
+     * `AccessibilityService.findFocus(FOCUS_INPUT)` is not enough on its own: it answers for the
+     * *active* window, and once a keyboard is up the active window is the input method. That is how
+     * this returned a node describing the IME rather than the field — `editable=false,
+     * visible=false` — which the safety check then read as "cannot confirm the input box is safe",
+     * refusing every attempt to type or paste into it.
+     *
+     * So: walk the windows, skip the IME's own, and among what is left prefer a node that really is
+     * an editable field. Anything found here is still checked by [ManualActionPolicy.checkFocusedInput];
+     * this only decides *which* node that check is asked about.
+     */
+    private fun findFocusedInputNode(): AccessibilityNodeInfo? {
+        // Every root and focused node obtained here is recycled before returning; the value handed
+        // back is a fresh copy, so the caller owns exactly one node to recycle and nothing points at
+        // a recycled one.
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            for (window in windows) {
+                window.root?.let { roots += it }
+            }
+            // A focused editable is the answer when one exists.
+            for (root in roots) {
+                for (focus in intArrayOf(
+                    AccessibilityNodeInfo.FOCUS_INPUT,
+                    AccessibilityNodeInfo.FOCUS_ACCESSIBILITY,
+                )) {
+                    val focused = root.findFocus(focus) ?: continue
+                    if (focused.isEditable && focused.isVisibleToUser) return AccessibilityNodeInfo.obtain(focused)
+                    focused.recycle()
+                }
+            }
+            // Nothing editable anywhere. Prefer a root belonging to the app on screen over whichever
+            // window happened to be enumerated first — that ordering is how the diagnostic ended up
+            // reporting `app=com.android.systemui`, which describes the status bar, not the field.
+            val wanted = rootInActiveWindow?.packageName?.toString()
+            val chosen = roots.firstOrNull { wanted != null && it.packageName?.toString() == wanted }
+                ?: roots.firstOrNull()
+            return chosen?.let { AccessibilityNodeInfo.obtain(it) }
+        } catch (ignored: Exception) {
+            return null
+        } finally {
+            roots.forEach { runCatching { it.recycle() } }
+        }
+    }
+
     fun validateFocusedInput(expectedRevision: String): ToolResult? {
         val screen = snapshot()
         if (expectedRevision.isBlank() || expectedRevision != screen.revision) {
+            LoopLog.event("[input] 拒绝输入：revision 不符 expected=${expectedRevision.take(8)} now=${screen.revision.take(8)}")
             return failure("stale_screen", "页面已变化，请重新观察后再输入。")
         }
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = findFocusedInputNode()
         return try {
             val target = focused?.let {
                 TextInputTarget(
@@ -546,6 +646,12 @@ class ScreenAccessService : AccessibilityService() {
                     enabled = it.isEnabled, visible = it.isVisibleToUser, password = it.isPassword,
                 )
             }
+            // Diagnostic for the blind-page input path: which of the six conditions in
+            // checkFocusedInput actually failed. Without it, "无法确认当前输入框是否安全" is a
+            // dead end — it names five different causes.
+            LoopLog.event(
+                "[input] focused=${focused != null} target=$target screenApp=${screen.app} sensitive=${screen.sensitive}",
+            )
             ManualActionPolicy.checkFocusedInput(screen, target)
         } finally {
             focused?.recycle()
@@ -553,28 +659,59 @@ class ScreenAccessService : AccessibilityService() {
     }
 
     /**
+     * What happened to a clipboard paste, in the form the caller needs to decide about the clipboard.
+     *
+     * The distinction that matters: [NotPastedClipboardKept] means the *text is already on the
+     * clipboard* and the person or the input method can still paste it. Treating that as a plain
+     * failure is what made the `wechat_input` skill unreachable — the skill's next step is to tap the
+     * keyboard's clipboard suggestion, and the old code had already wiped the clipboard by then.
+     */
+    sealed interface PasteOutcome {
+        data class Pasted(val detail: String) : PasteOutcome
+        data class NotPastedClipboardKept(val detail: String) : PasteOutcome
+        data class Failed(val detail: String) : PasteOutcome
+    }
+
+    /**
      * Pastes into whatever field currently has input focus.
      *
      * Apps like WeChat refuse node-level text writing and external input injection, but they do
      * honour a paste performed by their own focused field. That only works when the focused view
-     * is reachable through accessibility; when it is not, the person has to paste manually.
+     * is reachable through accessibility; when it is not — WeChat exposes nothing at all — the
+     * caller keeps the clipboard so the person, or the input method's clipboard suggestion, can
+     * still complete the paste. See `wechat_input` in SkillCatalog for how the loop uses that.
      */
-    suspend fun pasteIntoFocusedField(expectedRevision: String): ToolResult {
-        validateFocusedInput(expectedRevision)?.let { return it }
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    suspend fun pasteIntoFocusedField(expectedRevision: String): PasteOutcome {
+        // A stale revision is a real refusal: something moved, so the focused field is not the one
+        // the action was planned against. The clipboard is still left usable by the caller.
+        if (expectedRevision.isBlank() || expectedRevision != snapshot().revision) {
+            return PasteOutcome.Failed("页面已变化，请重新观察后再输入。")
+        }
+        val focused = findFocusedInputNode()
         try {
-            val target = focused?.let {
-                TextInputTarget(
-                    app = it.packageName?.toString(), editable = it.isEditable,
-                    enabled = it.isEnabled, visible = it.isVisibleToUser, password = it.isPassword,
+            if (focused == null || !focused.isEditable) {
+                return PasteOutcome.NotPastedClipboardKept(
+                    "读不到当前输入框（这类应用不提供无障碍控件），文字已放进剪贴板：" +
+                        "长按输入框选「粘贴」，或点键盘上方候选栏里的那句话。",
                 )
             }
-            ManualActionPolicy.checkFocusedInput(snapshot(), target)?.let { return it }
-            val ok = focused?.performAction(AccessibilityNodeInfo.ACTION_PASTE) == true
-            return if (ok) {
-                ToolResult(true, "已粘贴文字，等待检查页面。", screenChanged = true)
+            val target = TextInputTarget(
+                app = focused.packageName?.toString(), editable = focused.isEditable,
+                enabled = focused.isEnabled, visible = focused.isVisibleToUser,
+                password = focused.isPassword,
+            )
+            ManualActionPolicy.checkFocusedInput(snapshot(), target)?.let { refusal ->
+                return PasteOutcome.NotPastedClipboardKept(
+                    refusal.detail.trimEnd('。') + "；文字已放进剪贴板，可以自己粘贴。",
+                )
+            }
+            return if (focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                PasteOutcome.Pasted("已粘贴文字，等待检查页面。")
             } else {
-                failure("requires_user", "这个应用不接受程序粘贴，请您自己输入后按继续。")
+                PasteOutcome.NotPastedClipboardKept(
+                    "这个应用不接受程序粘贴，文字已放进剪贴板：" +
+                        "长按输入框选「粘贴」，或点键盘上方候选栏里的那句话。",
+                )
             }
         } finally {
             focused?.recycle()
@@ -705,6 +842,65 @@ class ScreenAccessService : AccessibilityService() {
     }
 
     /**
+     * Whether the page is photographic rather than flat UI.
+     *
+     * Flat UI uses a few dozen colours; a photograph uses thousands. Knowing this before encoding is
+     * what allows one encode instead of two: a photo-heavy page can never fit the lossless budget, so
+     * trying costs a full-size lossless pass and then a full-size JPEG pass on top of it.
+     */
+    private fun looksPhotographic(bitmap: Bitmap): Boolean {
+        val stepX = (bitmap.width / 32).coerceAtLeast(1)
+        val stepY = (bitmap.height / 32).coerceAtLeast(1)
+        val seen = HashSet<Int>()
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                // 4 bits per channel: close enough to call two shades the same, far from confusing a
+                // photo with a settings page.
+                seen.add(
+                    ((Color.red(pixel) shr 4) shl 8) or
+                        ((Color.green(pixel) shr 4) shl 4) or
+                        (Color.blue(pixel) shr 4),
+                )
+                if (seen.size > PHOTO_COLOR_LIMIT) return true
+                x += stepX
+            }
+            y += stepY
+        }
+        return false
+    }
+
+    /**
+     * Whether this frame is a blank capture of a page that forbids screenshots (`FLAG_SECURE`).
+     *
+     * A protected window comes back flat black: the page is visible to the person but no capture API
+     * may see it. The middle band is sampled so the (unprotected) status bar cannot hide the fact; a
+     * genuinely dark page still has text and icons, so it does not trip this.
+     */
+    private fun looksCaptureProtected(bitmap: Bitmap): Boolean {
+        val top = (bitmap.height * 0.25f).toInt()
+        val bottom = (bitmap.height * 0.75f).toInt()
+        val stepX = (bitmap.width / 24).coerceAtLeast(1)
+        val stepY = ((bottom - top) / 24).coerceAtLeast(1)
+        var samples = 0
+        var dark = 0
+        var y = top
+        while (y < bottom) {
+            var x = 0
+            while (x < bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                samples++
+                if (Color.red(pixel) + Color.green(pixel) + Color.blue(pixel) < 45) dark++
+                x += stepX
+            }
+            y += stepY
+        }
+        return samples > 0 && dark * 100 / samples >= 99
+    }
+
+    /**
      * Scaling, compression and base64 for one screenshot. CPU-bound: call it off the main thread.
      * Requires API 30 for WEBP_LOSSLESS; its only caller, [screenshot], returns early below API 30.
      */
@@ -715,15 +911,40 @@ class ScreenAccessService : AccessibilityService() {
         // copy can be immutable. Painting straight onto them threw and failed the whole screenshot.
         val target = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true) ?: scaled
         try {
+            // Sample the page *before* the coordinate grid is drawn: the grid adds bright pixels and
+            // would mask a frame that is black because the page forbids capture.
+            val protected = looksCaptureProtected(target)
+            // How photographic the page is decides the codec *once*. Trying lossless first on a
+            // photo-heavy page (a takeout listing full of dish pictures) produced megabytes, blew the
+            // budget, and forced a second full-size JPEG encode: 27 seconds of work per screenshot.
+            val photographic = looksPhotographic(target)
             drawGrid(target)
-            // Lossless first: JPEG's chroma subsampling is what destroys small coloured text, not
-            // the resolution alone. Phone UI is flat colour, so this is often smaller than JPEG.
+            var encoded = target
+            var mime: String
+            if (photographic) {
+                // Straight to JPEG at a size that is still readable on a phone: one encode, small.
+                encoded = scaleForModel(target, MODEL_IMAGE_MAX_WIDTH / 2)
+                mime = "image/jpeg"
+                val bytes = ByteArrayOutputStream().also {
+                    encoded.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it)
+                }.toByteArray()
+                if (encoded !== target) encoded.recycle()
+                return ToolResult(
+                    true,
+                    "已读取屏幕图像（${target.width}x${target.height}，图上有 10% 主刻度 + 5% 辅助网格，坐标按屏幕比例给出）。",
+                    image = ScreenImage(
+                        Base64.encodeToString(bytes, Base64.NO_WRAP), screen.revision, mime, protected,
+                    ),
+                )
+            }
+            // Flat UI: lossless keeps small coloured text exact, which is what reading a timetable or
+            // a label depends on, and it is cheap when the page has few colours.
             var bytes = ByteArrayOutputStream().also {
                 target.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, it)
             }.toByteArray()
-            var mime = "image/webp"
+            mime = "image/webp"
             if (bytes.size > MODEL_IMAGE_MAX_BYTES) {
-                // Photo-heavy screens do not compress losslessly; trade detail here.
+                // Only flat pages that still came out too large fall back, and that is rare.
                 val smaller = scaleForModel(target, MODEL_IMAGE_MAX_WIDTH / 2)
                 bytes = ByteArrayOutputStream().also {
                     smaller.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it)
@@ -731,12 +952,10 @@ class ScreenAccessService : AccessibilityService() {
                 if (smaller !== target) smaller.recycle()
                 mime = "image/jpeg"
             }
-            lastScreenshot = bytes
-            lastScreenshotSize = target.width to target.height
             return ToolResult(
                 true,
                 "已读取屏幕图像（${target.width}x${target.height}，图上有 10% 主刻度 + 5% 辅助网格，坐标按屏幕比例给出）。",
-                image = ScreenImage(Base64.encodeToString(bytes, Base64.NO_WRAP), screen.revision, mime),
+                image = ScreenImage(Base64.encodeToString(bytes, Base64.NO_WRAP), screen.revision, mime, protected),
             )
         } finally {
             if (target !== scaled) target.recycle()

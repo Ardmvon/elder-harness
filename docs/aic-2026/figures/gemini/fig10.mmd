@@ -1,0 +1,12 @@
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Noto Sans CJK SC, sans-serif","fontSize":"16px","primaryColor":"#ffffff","primaryTextColor":"#102a43","primaryBorderColor":"#1766ad","lineColor":"#49667d","secondaryColor":"#eaf2fa","secondaryBorderColor":"#1766ad","tertiaryColor":"#f5f9fd","tertiaryBorderColor":"#a77d41","clusterBkg":"#f7fbfe","clusterBorder":"#9fc0dd","edgeLabelBackground":"#ffffff","titleColor":"#102a43"}}}%%
+flowchart TD
+  S[检查端侧守望服务] -->|未运行| N[显示「未在守望」]
+  S -->|运行中| G1{"今日已捕获<br/>有效用机？"}
+  G1 -->|已捕获| OK[到发送时刻<br/>发送每日状态]
+  G1 -->|未捕获| G2{"已有 3 天历史<br/>且晚于中位数 90 分钟？"}
+  G2 -->|条件未达到| W[继续记录与观察]
+  G2 -->|条件达到| AL[发送用机提醒<br/>可能只是没电或关机]
+  classDef calm fill:#eaf2fa,stroke:#1766ad,stroke-width:1px;
+  classDef warn fill:#fbf3e6,stroke:#a77d41,stroke-width:1px;
+  class N,W calm;
+  class OK,AL warn;

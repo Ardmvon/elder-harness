@@ -1,0 +1,10 @@
+<section class="slide white appendix" data-section="appendix" data-title="安全样本版本对照">
+  <div class="topline"><span class="eyebrow">Q＆A / 已知样本，不外推未知风险</span><span class="brand">银龄智办</span></div>
+  <h1 class="title">15/20 是历史结果，20/20 是当前已知回归。</h1>
+  <div class="content">
+    <div class="version-history"><article><span class="pill neutral">历史基线</span><h3>修复前原始词表</h3><div class="number">6/20</div><p>显性 6 项被拦。<br>隐蔽 8 项、设备与账户边界 6 项未覆盖。</p></article><article><span class="pill neutral">历史报告</span><h3>当时的分级策略</h3><div class="number">15/20</div><p>显性 6 ＋ 隐蔽 8 ＋ 边界 1。<br>当时仍有 5 项边界漏拦。</p></article><article><span class="pill">当前离线核对</span><h3>已知样本回归</h3><div class="number green">20/20</div><p>这 6 项已知边界均交还本人。<br>这是回归通过，不是新的开放集评测。</p></article></div>
+    <div class="note">安全对照组 6 项，两组误拦均为 0；构造的 10 步任务中，逐步确认 10 次、策略组 1 次。<strong>不将构造次数写成真实老人平均打扰次数。</strong></div>
+    <p class="small muted rule">动作集：显性 6 项／隐蔽 8 项／设备与账户边界 6 项。测试调用同一个 ManualActionPolicy.checkScreen，保留原始历史词表作为基线。</p>
+  </div>
+  <div class="footer"><span class="src">实现与样本：Harness.kt“执行约束三组对照”与“X8”；历史对照：方案书表 42。当前核对日期：2026-10-17。</span><span class="pno">17</span></div>
+</section>

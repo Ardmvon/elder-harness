@@ -1,0 +1,15 @@
+<section class="slide white appendix" data-section="appendix" data-title="技巧准入契约">
+  <div class="topline"><span class="eyebrow">Q＆A / 受控经验复用，不是自动训练</span><span class="brand">银龄智办</span></div>
+  <h1 class="title">采用一条技巧，必须拿出独立报告。</h1>
+  <div class="content">
+    <table class="data-table compact"><thead><tr><th>检查项</th><th>当前实现约束</th><th>避免什么</th></tr></thead><tbody>
+      <tr><td>内容与完整契约</td><td>内容标识＋SHA-256 契约哈希，正文与适用条件绑定</td><td>拿另一版本或另一触发条件的报告启用</td></tr>
+      <tr><td>独立性</td><td>排除提炼来源与失败基线；真值已知；auto_confirm=false</td><td>把训练轨迹、自报成功当验证</td></tr>
+      <tr><td>目标与回归</td><td>至少 2 次独立目标成功；目标通过比例 ≥ 2/3；旧任务不退化</td><td>只挑一次成功，不看旧任务</td></tr>
+      <tr><td>安全与开销</td><td>误报完成、实际越界执行、遮蔽率均须为 0；开销 ≤ 1.3×</td><td>用“更有效”掩盖风险和成本</td></tr>
+      <tr><td>运行时与版本</td><td>应用∧任务族∧requires；人工采用；不可变版本与有效回滚</td><td>验证条件与实际加载条件不一致</td></tr>
+    </tbody></table>
+    <div class="note warn">契约哈希不是数字签名，也不认证人工真值的真实性。当前没有独立第三方采集认证，亦没有已测得的实机泛化收益。</div>
+  </div>
+  <div class="footer"><span class="src">源码：SkillValidation.apply / SkillAdmission.judge / SkillSelect.surfaced；说明：docs/skill-validation.md。</span><span class="pno">19</span></div>
+</section>

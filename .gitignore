@@ -1,23 +1,42 @@
 .gradle/
 .idea/
+.backup/
 .kotlin/
 **/build/
 local.properties
 *.iml
 *.apk
 .env*
+!.env.example
 *.jks
 *.keystore
-
-# harness 构建产物
-harness/out/
+*.bak
+*.bak-*
+*~
+.DS_Store
+node_modules/
 
 # 服务端本地开发
 server/.venv/
 server/hotline.db*
-server/**/__pycache__/
-server/.pytest_cache/
-server/.env
+__pycache__/
+.pytest_cache/
 
 # Binary document templates
 *.doc
+
+# 可从参赛材料源文件重新生成的中间产物
+docs/aic-2026/*.docx
+docs/aic-2026/*.pdf
+docs/aic-2026/deck/deck.html
+docs/aic-2026/deck/deck.print.html
+docs/aic-2026/deck/*.pdf
+docs/aic-2026/figures/fig*.mmd
+docs/aic-2026/figures/puppeteer.json
+docs/aic-2026/refs/**/cache/
+docs/aic-2026/preview-gemini/
+docs/aic-2026/deck-image-v*/previews/
+docs/aic-2026/deck-image-v*/*.pdf
+
+# 真机评测日志与结果（含页面文字，勿入库）
+tasks/runs/

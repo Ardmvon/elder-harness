@@ -1,0 +1,6 @@
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Noto Sans CJK SC, sans-serif","fontSize":"16px","primaryColor":"#ffffff","primaryTextColor":"#102a43","primaryBorderColor":"#1766ad","lineColor":"#49667d","secondaryColor":"#eaf2fa","secondaryBorderColor":"#1766ad","tertiaryColor":"#f5f9fd","tertiaryBorderColor":"#a77d41","clusterBkg":"#f7fbfe","clusterBorder":"#9fc0dd","edgeLabelBackground":"#ffffff","titleColor":"#102a43"}}}%%
+flowchart LR
+  R1["第一轮 · 9 步 PAUSED<br/>入口定位失败"] --> R2["第二轮 · 9 步 PAUSED<br/>页面切换成功<br/>结论日期缺少本轮证据"] --> R3["第三轮 · 13 步 STUCK<br/>捕获页面变化<br/>任务仍反复来回"]
+  R1 --> P1["目标版本检查<br/>拒绝过期操作"]
+  R2 --> P2["事实锚点核验<br/>拒绝无据结论"]
+  R3 --> P3["进展与停滞检测<br/>有界停止并交还"]

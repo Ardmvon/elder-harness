@@ -1,0 +1,14 @@
+<section class="slide white" data-section="main" data-title="动作绑定页面版本">
+  <div class="topline"><span class="eyebrow">05 / 机制一 · 动作与页面绑定</span><span class="brand">银龄智办</span></div>
+  <h1 class="title">页面变了，旧动作就不再有效。</h1>
+  <p class="subtitle">相同位置、相同临时编号，都不代表还是同一个按钮。</p>
+  <div class="content">
+    <div class="screen-pair">
+      <div class="screen-sim"><div class="screen-head"><span>决定动作时</span><span class="mono">revision A</span></div><div class="ghost-control">订单详情</div><div class="control"><span>查看物流</span><code>e12</code></div><div class="ghost-control">模型计划：点按这一个控件</div></div>
+      <div class="center"><span class="arrow">→</span><p class="caption">页面更新</p></div>
+      <div class="screen-sim"><div class="screen-head"><span>真正派发前</span><span class="mono">revision B</span></div><div class="ghost-control">布局已改变</div><div class="control risky"><span>确认收货</span><code>e12</code></div><div class="ghost-control">旧控件已无法唯一重绑 → 拒绝旧动作</div></div>
+    </div>
+    <div class="policy-lines"><div class="rule"><h3>控件动作：只接受唯一身份重绑</h3><p>派发前重新观察；不是拿着旧编号继续点。<br>重绑后，还要重新检查页面与控件风险。</p></div><div class="rule"><h3>坐标动作：不跨页面版本复用</h3><p>有可操作控件时，落点吸附到控件或拒绝。<br>真正盲页的截图定位，另走同意与版本检查。</p></div></div>
+  </div>
+  <div class="footer"><span class="src">机制示意，非实机前后截图。实现与回归：ScreenActionGuard / AgentLoopDispatchTest / RealDeviceRegressionTest。</span><span class="pno">06</span></div>
+</section>

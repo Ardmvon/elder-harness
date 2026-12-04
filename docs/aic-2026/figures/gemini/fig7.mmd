@@ -1,0 +1,12 @@
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Noto Sans CJK SC, sans-serif","fontSize":"16px","primaryColor":"#ffffff","primaryTextColor":"#102a43","primaryBorderColor":"#1766ad","lineColor":"#49667d","secondaryColor":"#eaf2fa","secondaryBorderColor":"#1766ad","tertiaryColor":"#f5f9fd","tertiaryBorderColor":"#a77d41","clusterBkg":"#f7fbfe","clusterBorder":"#9fc0dd","edgeLabelBackground":"#ffffff","titleColor":"#102a43"}}}%%
+flowchart TD
+  A[老人发起任务] --> B[观察当前页面<br/>控件树与截图]
+  B --> C[模型规划下一步]
+  C -->|候选动作| G{本地执行校验}
+  G -->|通过| K[手机执行<br/>记录动作与效果]
+  K --> B
+  G -->|需要本人| P[大字提示与本人接手]
+  C -->|澄清或求助| P
+  P -->|继续办理| B
+  C -->|完成声明| D[动作与证据核验<br/>本地检查后模型复核]
+  D --> E[结果卡与语音<br/>办理结果及下一步]

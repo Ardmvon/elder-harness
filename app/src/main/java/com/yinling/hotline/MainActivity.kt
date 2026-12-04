@@ -1,5 +1,6 @@
 package com.yinling.hotline
 
+
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -11,38 +12,36 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
-import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Surface
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
@@ -55,18 +54,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.yinling.hotline.settings.SettingsScreen
 
 class MainActivity : ComponentActivity() {
     private val session get() = (application as HotlineApp).session
     private var permissionVersion by mutableIntStateOf(0)
+    private var approvalAfterStop = false
 
     /**
      * Whether this phone can turn speech into text for us.
@@ -96,16 +96,61 @@ class MainActivity : ComponentActivity() {
         OverlayService.setHiddenInApp(false)
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (approvalAfterStop) {
+            approvalAfterStop = false
+            session.answer(true)
+        }
+    }
+
+    private fun confirmAndReturn(approved: Boolean) {
+        if (!approved) {
+            session.answer(false)
+            return
+        }
+        approvalAfterStop = true
+        if (!moveTaskToBack(true)) {
+            approvalAfterStop = false
+            Toast.makeText(this, "未能返回原页面，请回到原页面后再确认。", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * The deliberate way out.
+     *
+     * Swiping the app out of recents intentionally does not stop the guardian: the floating panel is
+     * a foreground service, so the elder keeps the help channel even if the task list is cleared. That
+     * makes an explicit exit necessary — stop the service (with it the bubble and the notification),
+     * hang up the microphone, and remove the task.
+     */
+    private fun exitApp() {
+        session.voice.stop()
+        session.stop()
+        stopService(Intent(this, OverlayService::class.java))
+        getSystemService(android.app.NotificationManager::class.java)?.cancel(Notices.ID_ALIVE)
+        finishAndRemoveTask()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDebugIntent()
         // Opening the app once is enough to put the守护 in place.
         startOverlay()
+        // A spoken instruction starts a task, so this screen gets out of the way; the floating panel
+        // is what stays visible while the assistant works in other apps.
+        session.onSpokenInstructionHandled = {
+            runCatching {
+                startOverlay()
+                moveTaskToBack(true)
+            }
+        }
         setContent {
             val state by session.state.collectAsState()
             val hotline = application as HotlineApp
             val scope = rememberCoroutineScope()
-            var settings by remember { mutableStateOf(false) }
+            var settings by rememberSaveable { mutableStateOf(false) }
+            var familyMode by rememberSaveable { mutableStateOf(false) }
             var request by remember { mutableStateOf(state.goal) }
             // Server-side recognition (iFlytek, through our server) beats the phone's own: this phone
             // owns neither a RecognitionService nor a usable engine, so its keyboard is all it has.
@@ -154,19 +199,39 @@ class MainActivity : ComponentActivity() {
             )) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (settings) {
-                        SettingsPage(session, onBack = { settings = false })
+                        SettingsScreen(
+                            session,
+                            refreshKey = permissionVersion,
+                            onBack = {
+                                canListen = session.server.isConfigured() && session.server.speechEnabled
+                                settings = false
+                            },
+                            onExit = { exitApp() },
+                        )
                     } else {
                         val tick = permissionVersion
                         val devMode = session.autoConfirm
-                        val history = remember(tick) { session.history() }
-                        HomePage(
+                        if (familyMode) {
+                            FamilyModeScreen(
+                                session = session,
+                                onBack = { familyMode = false },
+                            )
+                        } else {
+                            HomePage(
                             state = state,
                             autoConfirm = devMode,
-                            history = history,
+                            onQuickTask = { goal ->
+                                startOverlay()
+                                session.start(goal)
+                                moveTaskToBack(true)
+                            },
                             request = request,
                             onRequest = { request = it },
                             overlayReady = remember(tick) { Settings.canDrawOverlays(this) },
-                            accessReady = remember(tick) { ScreenAccessService.active != null },
+                            // "没开" means switched off in system settings, not "the binder has not
+                            // attached yet": reading active != null here made the first frame after a
+                            // launch show a false red "无障碍服务没开" until some state update re-rendered.
+                            accessEnabled = remember(tick) { ScreenAccessService.isEnabled(this) },
                             voiceAvailable = remember(tick) { !voiceBroken && hasSpeechRecognizer() },
                             canListen = canListen,
                             listening = listening,
@@ -239,10 +304,16 @@ class MainActivity : ComponentActivity() {
                                     session.call()
                                 }
                             },
+                            onReplay = session::replayCurrent,
                             onSettings = { settings = true },
                             onFinish = session::finish,
-                            onStop = session::stop,
-                            onConfirm = session::answer,
+                            // Pausing from the circle must also hang up the microphone; otherwise
+                            // the task stops but the screen keeps saying it is listening.
+                            onStop = {
+                                session.voice.stop()
+                                session.stop()
+                            },
+                            onConfirm = ::confirmAndReturn,
                             answer = answer,
                             onAnswerChange = { answer = it },
                             onAnswer = { text ->
@@ -251,14 +322,12 @@ class MainActivity : ComponentActivity() {
                                 answer = ""
                                 moveTaskToBack(true)
                             },
-                            onRestore = { id ->
-                                startOverlay()
-                                session.restore(id)
-                                moveTaskToBack(true)
-                            },
                             onDismissCircleMessage = session::dismissCircleMessage,
                             onConfirmSuccess = session::confirmTaskSuccess,
-                        )
+                            onConfirmReviewed = session::confirmReviewedResult,
+                            onFamilyMode = { familyMode = true },
+                            )
+                        }
                     }
                 }
             }
@@ -296,15 +365,28 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** A small speaker beside a message: repeats it for someone who did not catch it. */
+@Composable
+private fun ReplayIcon(onReplay: () -> Unit, modifier: Modifier = Modifier) {
+    IconButton(onClick = onReplay, modifier = modifier.size(36.dp)) {
+        Icon(
+            painter = painterResource(R.drawable.ic_speaker),
+            contentDescription = "再念一遍",
+            tint = Elder.inkSoft,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
 @Composable
 private fun HomePage(
     state: SessionState,
     autoConfirm: Boolean,
-    history: List<SavedSession>,
+    onQuickTask: (String) -> Unit,
     request: String,
     onRequest: (String) -> Unit,
     overlayReady: Boolean,
-    accessReady: Boolean,
+    accessEnabled: Boolean,
     voiceAvailable: Boolean,
     canListen: Boolean,
     listening: Boolean,
@@ -318,13 +400,15 @@ private fun HomePage(
     onResumeTask: () -> Unit,
     onFamily: () -> Unit,
     onCall: () -> Unit,
+    onReplay: () -> Unit,
+    onFamilyMode: () -> Unit,
     onSettings: () -> Unit,
     onFinish: () -> Unit,
     onStop: () -> Unit,
     onConfirm: (Boolean) -> Unit,
-    onRestore: (String) -> Unit,
     onDismissCircleMessage: () -> Unit,
     onConfirmSuccess: () -> Unit,
+    onConfirmReviewed: () -> Unit,
     answer: String,
     onAnswerChange: (String) -> Unit,
     onAnswer: (String) -> Unit,
@@ -336,26 +420,56 @@ private fun HomePage(
     // family outranks the task, because it is short and was sent by a person waiting for a reply.
     val statusLine = when {
         circleMessage != null -> "家人有话说"
-        state.outcomeUnverified -> "结果无法核实"
+        state.awaitingReview -> "结果待您确认"
         else -> statusText(state.phase)
     }
     val tone = if (circleMessage != null) Elder.brand else statusTone(state.phase)
     var typing by remember { mutableStateOf(false) }
+    var familyOptions by remember { mutableStateOf(false) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // targetSdk 35 draws edge-to-edge: keep the one-button screen clear of the system bars.
+    Box(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
         Column(
             modifier = Modifier.fillMaxSize().padding(Elder.screenPadding),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 家人模式: the left-hand mirror of the settings gear — talk to the assistant about
+                // the phone instead of hunting through the settings list.
+                IconButton(onClick = onFamilyMode) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_family),
+                        contentDescription = "家人模式",
+                        tint = Elder.inkSoft,
+                    )
+                }
                 // Small and out of the way: the family sets the phone up once, the elder never needs it.
                 IconButton(onClick = onSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "家人设置", tint = Elder.line)
+                    Icon(Icons.Default.Settings, contentDescription = "家人设置", tint = Elder.inkSoft)
                 }
             }
 
-            Spacer(Modifier.weight(1f))
-
+            // The page scrolls: a question card plus the answer field can be taller than the screen
+            // on a phone with large text, and the bottom row must stay reachable. When the content
+            // fits, the same block is vertically centred, which is the one-button home layout.
+            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                val viewportHeight = maxHeight
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = viewportHeight),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+            if (state.trialSkill.isNotBlank()) {
+                Text("候选技巧试验 · 请勿用于真实业务", fontSize = Elder.hint, color = Elder.attention)
+            }
             ElderStatusLine(statusLine, tone, modifier = Modifier.fillMaxWidth())
 
             Spacer(Modifier.height(Elder.gap))
@@ -363,30 +477,35 @@ private fun HomePage(
             // The circle always means "the one obvious thing to do now". It used to be a dead
             // control whenever a task was paused: tapping it opened an input that was only rendered
             // when no task existed, so the biggest button on the screen did nothing.
-            val resumable = !state.outcomeUnverified && (state.phase == TaskPhase.PAUSED ||
+            val resumable = state.phase == TaskPhase.PAUSED ||
                 state.phase == TaskPhase.NEEDS_PERSON ||
                 state.phase == TaskPhase.NEEDS_FAMILY ||
-                state.phase == TaskPhase.CANNOT)
+                state.phase == TaskPhase.CANNOT
             val circleCaption = when {
                 circleMessage != null -> "知道了"
-                speaking -> "我在说…"
+                // A running task owns this button: the caption has to describe what a tap does.
+                // "正在听…" moves to the hint so the person still knows interruption is possible.
                 transcribing -> "正在听懂…"
-                listening -> "正在听…"
                 busy -> "暂停办理"
+                speaking -> "我在说…"
+                listening -> "正在听…"
                 state.phase == TaskPhase.COMPLETED -> "知道了"
-                state.outcomeUnverified -> "结束这件事"
+                state.awaitingReview -> "我确认办好了"
                 resumable -> "接着办"
-                canListen || voiceAvailable -> "说给接线员听"
+                canListen || voiceAvailable -> "说给助手听"
                 else -> "打字或说话"
             }
             val circleHint = when {
                 circleMessage != null -> "点一下表示您看到了"
-                speaking -> "直接开口，我会停下来听"
                 transcribing -> "稍等一下"
-                listening -> "说完就停，或再点一下"
+                // The task owns the button; the open microphone is reported quietly here instead of
+                // replacing the pause caption with "正在听…".
+                busy && listening -> "正在听，您直接说话可打断；点一下暂停"
                 busy -> "正在办事，点一下就停"
+                speaking -> "直接开口，我会停下来听"
+                listening -> "说完就停，或再点一下"
                 state.phase == TaskPhase.COMPLETED -> "这件事办好了"
-                state.outcomeUnverified -> "结果未核实，点一下结束任务"
+                state.awaitingReview -> "结果没自动核实，点一下表示您确认办好了"
                 resumable -> "上次这件事还没办完"
                 canListen -> "点一下开始说话"
                 voiceAvailable -> "点一下，说出您要办的事"
@@ -404,7 +523,7 @@ private fun HomePage(
                     busy -> Icons.Default.Close
                     listening || transcribing -> Icons.Default.Mic
                     state.phase == TaskPhase.COMPLETED -> Icons.Default.Check
-                    state.outcomeUnverified -> Icons.Default.Close
+                    state.awaitingReview -> Icons.Default.Check
                     resumable -> Icons.AutoMirrored.Filled.KeyboardArrowRight
                     canListen || voiceAvailable -> Icons.Default.Mic
                     else -> Icons.Default.Edit
@@ -412,11 +531,14 @@ private fun HomePage(
                 onClick = {
                     when {
                         circleMessage != null -> onDismissCircleMessage()
-                        listening -> onListen()
                         transcribing -> Unit
+                        // A running task wins even while the microphone is open: a tap must pause it.
+                        // Ending the conversation first would leave the task running under a button
+                        // labelled "暂停办理".
                         busy -> onStop()
+                        listening -> onListen()
                         state.phase == TaskPhase.COMPLETED -> onFinish()
-                        state.outcomeUnverified -> onFinish()
+                        state.awaitingReview -> onConfirmReviewed()
                         resumable -> onResumeTask()
                         canListen -> onListen()
                         voiceAvailable -> onVoice()
@@ -429,14 +551,6 @@ private fun HomePage(
 
             // A quiet fallback only when the page has room: no current task, no family message.
             // The person asked for this once; it should not take over the one-button home screen.
-            val unfinished = history.firstOrNull { it.unfinished }
-            if (circleMessage == null && !hasTask && unfinished != null) {
-                ElderCard {
-                    Text("上次没办完的事", fontSize = Elder.heading, fontWeight = FontWeight.SemiBold)
-                    Text(unfinished.goal, fontSize = Elder.body)
-                    ElderPrimaryButton("接着办这件事", { onRestore(unfinished.id) })
-                }
-            }
 
             // Cards appear only when the person actually has a decision to make. A family message
             // replaces the task card until it is acknowledged, but does not disturb the task itself.
@@ -456,33 +570,55 @@ private fun HomePage(
                         Text(circleMessage.title, fontSize = Elder.body, fontWeight = FontWeight.SemiBold)
                     }
                     if (circleMessage.body.isNotBlank()) {
-                        Text(circleMessage.body, fontSize = Elder.body)
+                        Row(verticalAlignment = Alignment.Top) {
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Text(circleMessage.body, fontSize = Elder.body)
+                            }
+                            ReplayIcon(onReplay)
+                        }
                     }
                     ElderPrimaryButton("知道了", onDismissCircleMessage)
                 }
 
                 state.phase == TaskPhase.CONFIRMING -> ElderCard {
-                    Text(state.message, fontSize = Elder.body)
+                    Row(verticalAlignment = Alignment.Top) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            MarkdownText(state.message, Elder.body)
+                        }
+                        ReplayIcon(onReplay)
+                    }
                     ElderPrimaryButton("确认", { onConfirm(true) })
                     ElderSecondaryButton("取消", { onConfirm(false) })
                 }
 
                 state.phase == TaskPhase.ASKING -> ElderCard {
                     Text(state.goal, fontSize = Elder.hint, color = Elder.inkSoft)
-                    Text(state.message, fontSize = Elder.body)
+                    Row(verticalAlignment = Alignment.Top) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            MarkdownText(state.message, Elder.body)
+                        }
+                        ReplayIcon(onReplay)
+                    }
                     OutlinedTextField(
                         value = answer,
                         onValueChange = onAnswerChange,
-                        label = { Text("回答接线员") },
+                        label = { Text("回答助手") },
                         modifier = Modifier.fillMaxWidth(),
                         textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = Elder.body),
                     )
                     ElderPrimaryButton("回答", { onAnswer(answer) }, enabled = answer.isNotBlank())
                 }
 
-                state.outcomeUnverified -> ElderCard {
-                    Text("结果无法核实", fontSize = Elder.heading, fontWeight = FontWeight.SemiBold)
-                    Text(state.message, fontSize = Elder.body)
+                state.awaitingReview -> ElderCard {
+                    Text("结果请您看一眼", fontSize = Elder.heading, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.Top) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            MarkdownText(state.message, Elder.body)
+                        }
+                        ReplayIcon(onReplay)
+                    }
+                    ElderPrimaryButton("我确认办好了", onConfirmReviewed)
+                    ElderSecondaryButton("还没办完，接着办", onResumeTask)
                     ElderSecondaryButton("结束这件事", onFinish)
                 }
 
@@ -494,7 +630,12 @@ private fun HomePage(
                         Text("要办的事", fontSize = Elder.hint, color = Elder.inkSoft)
                         Text(state.goal, fontSize = Elder.body, fontWeight = FontWeight.SemiBold)
                     }
-                    Text(state.message, fontSize = Elder.body)
+                    Row(verticalAlignment = Alignment.Top) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            MarkdownText(state.message, Elder.body)
+                        }
+                        ReplayIcon(onReplay)
+                    }
                     ElderPrimaryButton(
                         if (state.phase == TaskPhase.NEEDS_PERSON || state.needsPersonStep) "我已操作，继续" else "接着办",
                         onResumeTask,
@@ -503,12 +644,27 @@ private fun HomePage(
                 }
 
                 state.phase == TaskPhase.COMPLETED -> ElderCard {
-                    Text(state.message, fontSize = Elder.body)
+                    Row(verticalAlignment = Alignment.Top) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            MarkdownText(state.message, Elder.body)
+                        }
+                        ReplayIcon(onReplay)
+                    }
                     if (state.awaitingSuccessConfirmation) {
                         ElderPrimaryButton("这次办成了，记住这个方法", onConfirmSuccess)
                         ElderSecondaryButton("知道了", onFinish)
                     } else {
                         ElderPrimaryButton("知道了", onFinish)
+                    }
+                    if (state.goal.isNotBlank()) {
+                        // A quiet text link, not another full-width button: repeating a task is
+                        // useful but should not compete with "知道了" / "记住这个方法".
+                        TextButton(
+                            onClick = { onQuickTask(state.goal) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("再办一次", fontSize = Elder.hint, color = Elder.inkSoft)
+                        }
                     }
                 }
 
@@ -540,7 +696,7 @@ private fun HomePage(
             }
 
             // Only when something is broken does the page ask for anything else.
-            if (!accessReady) {
+            if (!accessEnabled) {
                 Spacer(Modifier.height(Elder.gapSmall))
                 ElderNotice("我现在看不见屏幕：无障碍服务没开。", Elder.problem) {
                     ElderSecondaryButton("开启屏幕协助", onAccessPermission)
@@ -552,7 +708,9 @@ private fun HomePage(
                 }
             }
 
-            Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
 
             // The safety net, kept quiet but never removed: when the assistant cannot help, a person
             // is the answer.
@@ -565,464 +723,30 @@ private fun HomePage(
                         Text("打字", fontSize = Elder.hint, color = Elder.inkSoft)
                     }
                 }
-                TextButton(onClick = onFamily) {
-                    Text("请家人帮忙", fontSize = Elder.hint, color = Elder.inkSoft)
-                }
-                TextButton(onClick = onCall) {
-                    Text("给家人打电话", fontSize = Elder.hint, color = Elder.inkSoft)
+                // Two family options folded into one quiet entry: the home page is not a menu.
+                TextButton(onClick = { familyOptions = true }) {
+                    Text("找家人", fontSize = Elder.hint, color = Elder.inkSoft)
                 }
             }
-        }
-    }
-}
-
-
-@Composable
-private fun SettingsPage(session: SessionController, onBack: () -> Unit) {
-    val context = LocalContext.current
-    var familyName by remember { mutableStateOf(session.familyName) }
-    var familyPhone by remember { mutableStateOf(session.familyPhone) }
-    var endpoint by remember { mutableStateOf(session.endpoint) }
-    var model by remember { mutableStateOf(session.model) }
-    var key by remember { mutableStateOf(session.apiKey) }
-    var vision by remember { mutableStateOf(session.visionEnabled) }
-    var developer by remember { mutableStateOf(session.developerMode) }
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Row {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
-            Text("家人设置", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        }
-        Text(
-            "这些是给家人装的，老人不需要进来（首页长按标题可以进来）。",
-            fontSize = 15.sp,
-            color = Color.DarkGray,
-        )
-        var speak by remember { mutableStateOf(session.speakerEnabled) }
-        var speakerState by remember { mutableStateOf(session.speakerStatus()) }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("语音播报", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Text("接线员说话时念出来，看不清屏幕也听得见。", fontSize = 15.sp, color = Color.DarkGray)
-                Text(speakerState, fontSize = 14.sp, color = Color.DarkGray)
-            }
-            Switch(
-                checked = speak,
-                onCheckedChange = { on ->
-                    speak = on
-                    session.speakerEnabled = on
-                    // Ask the engine to start now so the status line tells the truth immediately.
-                    session.tryPrepareSpeaker()
-                    speakerState = session.speakerStatus()
-                },
-            )
-        }
-        if (!speakerState.startsWith("可用")) {
-            // Chinese OEM phones often ship no usable engine at all; the family has to install one,
-            // and that is a one-tap trip to the system screen rather than something we can do.
-            OutlinedButton(
-                onClick = { (context.applicationContext as HotlineApp).openTextToSpeechSettings() },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("去设置语音（系统 → 文字转语音）", fontSize = 16.sp) }
-        }
-        Text("家人", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        OutlinedTextField(familyName, { familyName = it }, label = { Text("称呼") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(familyPhone, { familyPhone = it }, label = { Text("电话号码") }, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        Text("智能接线员", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text("办事时，当前页面的可见文字会发送到这里填写的模型服务。", fontSize = 15.sp)
-        OutlinedTextField(endpoint, { endpoint = it }, label = { Text("服务地址") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(model, { model = it }, label = { Text("模型") }, modifier = Modifier.fillMaxWidth())
-        Text(
-            "建议 deepseek-chat：实测同一任务步数少得多、坐标也更准（3~6 步 vs 19~32 步）。" +
-                "带思考的模型（如 deepseek-flash）每步都要权衡，反而容易来回试、点不准。",
-            fontSize = 14.sp,
-            color = Color.DarkGray,
-        )
-        OutlinedTextField(
-            key, { key = it }, label = { Text("访问密钥") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("允许请求屏幕图像", fontSize = 17.sp)
-            Switch(checked = vision, onCheckedChange = { vision = it })
-        }
-        Text("仅在模型支持图片时开启。开启后，盲页面会自动把当前屏幕图像发给该模型。", fontSize = 14.sp)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("开发者模式", fontSize = 17.sp)
-            Switch(checked = developer, onCheckedChange = { developer = it })
-        }
-        Text("调试试用：所有操作不再询问，直接执行；完整对话写入 files/loop.log。给老人用请关闭。", fontSize = 14.sp)
-        Text("访问密钥保存在本机加密存储（Android Keystore），重启后仍然可用；换手机需要重新填写。", fontSize = 14.sp, color = Color.DarkGray)
-        Spacer(Modifier.height(8.dp))
-        KeepAliveSection()
-        Spacer(Modifier.height(8.dp))
-        PeaceSection()
-        Spacer(Modifier.height(8.dp))
-        SkillSection()
-        Spacer(Modifier.height(8.dp))
-        ServerSection()
-        Button(onClick = {
-            session.familyName = familyName.trim()
-            session.familyPhone = familyPhone.trim()
-            session.endpoint = endpoint.trim()
-            session.model = model.trim()
-            session.apiKey = key.trim()
-            session.visionEnabled = vision
-            session.developerMode = developer
-            onBack()
-        }, modifier = Modifier.fillMaxWidth().height(56.dp)) { Text("保存", fontSize = 19.sp) }
-    }
-}
-
-/**
- * "Keep me running": the three switches an app cannot flip for itself. Each one states plainly
- * whether it is on, because the failure this screen exists to prevent is the person believing the
- * assistant is watching when it is not.
- */
-@Composable
-private fun KeepAliveSection() {
-    val context = LocalContext.current
-    var tick by remember { mutableIntStateOf(0) }
-    val running = remember(tick) { ScreenAccessService.isRunning() }
-    val enabled = remember(tick) { ScreenAccessService.isEnabled(context) }
-    val batteryFree = remember(tick) { KeepAlive.isIgnoringBatteryOptimizations(context) }
-    val canNotify = remember(tick) { KeepAlive.notificationsAllowed(context) }
-    var autoStartFound by remember { mutableStateOf<Boolean?>(null) }
-    val askNotifications = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { tick++ }
-
-    val good = Color(0xFF087E75)
-    val bad = Color(0xFFC46A14)
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("一直运行", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text("这三样决定我能不能一直在后台看着手机。给老人用的手机上都要打开。", fontSize = 15.sp)
-
-        Text(
-            when {
-                running -> "① 无障碍服务：运行中 ✓"
-                enabled -> "① 无障碍服务：已开启，等系统连接…"
-                else -> "① 无障碍服务：未开启 ✗ 我既看不到屏幕，也没法操作"
-            },
-            fontSize = 16.sp,
-            color = if (running) good else bad,
-        )
-        if (!running) {
-            OutlinedButton(
-                onClick = { KeepAlive.openAccessibilitySettings(context) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("去开启无障碍服务") }
-        }
-
-        Text(
-            if (batteryFree) "② 电池优化：已忽略 ✓" else "② 电池优化：系统可能随时杀掉我 ✗",
-            fontSize = 16.sp,
-            color = if (batteryFree) good else bad,
-        )
-        if (!batteryFree) {
-            OutlinedButton(
-                onClick = { KeepAlive.requestIgnoreBatteryOptimizations(context) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("把本应用加入电池白名单") }
-        }
-
-        Text(
-            if (autoStartFound == true) "③ 自启动：已打开设置页" else "③ 自启动：需要在系统设置里允许本应用自启动",
-            fontSize = 16.sp,
-            color = if (autoStartFound == true) good else bad,
-        )
-        OutlinedButton(
-            onClick = { autoStartFound = KeepAlive.openAutoStartSettings(context) },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("打开自启动设置") }
-        if (autoStartFound == false) {
-            Text("没找到自启动页，已打开应用详情：请在系统的“省电/自启动”里允许本应用。", fontSize = 14.sp)
-        }
-
-        if (!canNotify) {
-            Text("④ 通知权限：未开启（掉线时我无法提醒您）", fontSize = 16.sp, color = bad)
-            OutlinedButton(
-                onClick = { askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("允许通知") }
-        }
-
-        TextButton(onClick = { tick++ }) { Text("重新检查") }
-    }
-}
-
-/**
- * The peace-of-mind agreement, written as an agreement rather than a promise.
- *
- * On the phones this runs on, an app cannot be a dependable 24/7 watch: the accessibility service is
- * removed by the system after a reboot and background execution is restricted. So the mechanism is a
- * daily message the family expects — a missing message is the alarm — and the screen says so instead
- * of implying that a phone can be trusted to notice everything.
- */
-@Composable
-private fun PeaceSection() {
-    val context = LocalContext.current
-    val peace = remember { (context.applicationContext as HotlineApp).peace }
-    var tick by remember { mutableIntStateOf(0) }
-    var enabled by remember { mutableStateOf(peace.enabled) }
-    var who by remember { mutableStateOf(peace.who) }
-    var okMinute by remember { mutableStateOf(peace.okMinuteOfDay) }
-    val canSms = remember(tick) {
-        context.checkSelfPermission(android.Manifest.permission.SEND_SMS) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-    }
-    val askSms = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { tick++ }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("平安确认（和家人的约定）", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text(
-            "开启后每天给家人发一条“报平安”。和家人的约定是：收不到这条消息，就打个电话。" +
-                "这不是系统级的看护——手机没电、或系统把服务杀掉时我发不出去，所以这条约定比功能本身更重要。",
-            fontSize = 15.sp,
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("开启平安确认", fontSize = 17.sp)
-            Switch(checked = enabled, onCheckedChange = { enabled = it; peace.enabled = it; tick++ })
-        }
-        OutlinedTextField(
-            who, { who = it; peace.who = it },
-            label = { Text("老人称呼（如：妈妈）") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Text("每天几点前发这条消息", fontSize = 16.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf(8 * 60, 9 * 60, 10 * 60).forEach { minute ->
-                OutlinedButton(
-                    onClick = { okMinute = minute; peace.okMinuteOfDay = minute; tick++ },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        "%02d:00".format(minute / 60),
-                        fontWeight = if (okMinute == minute) FontWeight.Bold else FontWeight.Normal,
-                    )
-                }
-            }
-        }
-        if (!canSms) {
-            Text("短信权限未开启，我发不出这条消息。", fontSize = 16.sp, color = Color(0xFFC46A14))
-            OutlinedButton(
-                onClick = { askSms.launch(android.Manifest.permission.SEND_SMS) },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("允许发送短信") }
-        }
-        Text(remember(tick) { peace.status() }, fontSize = 15.sp)
-        OutlinedButton(
-            onClick = {
-                val decision = peace.preview()
-                LoopLog.event("[peace] 手动检查：$decision")
-                tick++
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("现在检查一次（不会发送）") }
-    }
-}
-
-/**
- * A deliberately small window into generated skills.
- *
- * The model's flow summaries are not trusted immediately: they land in candidate/, the family can
- * view them, adopt one, and roll it back to retired/. Only active files are handed to the planner.
- */
-@Composable
-private fun SkillSection() {
-    val context = LocalContext.current
-    val app = context.applicationContext as HotlineApp
-    val store = remember { app.skills }
-    var tick by remember { mutableIntStateOf(0) }
-    var expanded by remember { mutableStateOf<String?>(null) }
-    val candidates = remember(tick) { store.candidateSkills() }
-    val active = remember(tick) { SkillCatalog.skills }
-
-    fun refresh() {
-        app.refreshSkills()
-        tick++
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("技巧", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text(
-            "模型从成功任务里总结出的流程先进入候选；采用后才会出现在 load_skill 里，可随时回退。" +
-                "这里只存文字步骤，不存截图，也不自动执行关键操作。",
-            fontSize = 15.sp,
-        )
-
-        Text("候选技巧", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-        if (candidates.isEmpty()) {
-            Text("暂无候选技巧。", fontSize = 15.sp, color = Color.DarkGray)
-        }
-        candidates.forEach { skill ->
-            ElderCard {
-                Text(skill.description, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Text("${skill.name} · v${skill.version} · 候选", fontSize = 13.sp, color = Color.DarkGray)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = {
-                        expanded = if (expanded == skill.name) null else skill.name
-                    }) { Text("查看") }
-                    TextButton(onClick = {
-                        if (runCatching { store.promote(skill.name) }.getOrDefault(false)) {
-                            Toast.makeText(context, "已采用，下一次任务会看到它", Toast.LENGTH_SHORT).show()
-                            refresh()
-                        } else {
-                            Toast.makeText(context, "采用失败，候选文件可能已移动", Toast.LENGTH_SHORT).show()
+            if (familyOptions) {
+                AlertDialog(
+                    onDismissRequest = { familyOptions = false },
+                    title = { Text("找家人", fontSize = Elder.heading, fontWeight = FontWeight.SemiBold) },
+                    text = { Text("请家人来帮忙，还是直接打个电话？", fontSize = Elder.body) },
+                    confirmButton = {
+                        TextButton(onClick = { familyOptions = false; onFamily() }) {
+                            Text("请家人帮忙", fontSize = Elder.body)
                         }
-                    }) { Text("采用") }
-                    TextButton(onClick = {
-                        if (runCatching { store.deleteCandidate(skill.name) }.getOrDefault(false)) {
-                            refresh()
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { familyOptions = false; onCall() }) {
+                            Text("给家人打电话", fontSize = Elder.body)
                         }
-                    }) { Text("删除") }
-                }
-                if (expanded == skill.name) {
-                    Text(skill.body, fontSize = 14.sp)
-                }
-            }
-        }
-
-        Text("当前生效的技巧", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-        active.forEach { skill ->
-            ElderCard {
-                Text(skill.description, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "${skill.name} · v${skill.version} · " +
-                        (if (skill.source == "learned") "模型生成" else "内置"),
-                    fontSize = 13.sp,
-                    color = Color.DarkGray,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = {
-                        expanded = if (expanded == skill.name) null else skill.name
-                    }) { Text("查看") }
-                    if (skill.source == "learned") {
-                        TextButton(onClick = {
-                            if (runCatching { store.retire(skill.name) }.getOrDefault(false)) {
-                                Toast.makeText(context, "已回退，下一次任务不再加载它", Toast.LENGTH_SHORT).show()
-                                refresh()
-                            }
-                        }) { Text("回退") }
-                    }
-                }
-                if (expanded == skill.name) {
-                    Text(skill.body, fontSize = 14.sp)
-                }
-            }
-        }
-    }
-}
-
-/**
- * Pairing this phone with the trusted circle.
- *
- * The family sets this up once. After that the phone reports what happened, and the people who care
- * open a web link — no app for them to install, and no extra permission for the elder to grant.
- */
-@Composable
-private fun ServerSection() {
-    val context = LocalContext.current
-    val app = context.applicationContext as HotlineApp
-    val server = remember { ServerClient(app) }
-    val scope = rememberCoroutineScope()
-    var tick by remember { mutableIntStateOf(0) }
-    var address by remember { mutableStateOf(server.baseUrl) }
-    var elder by remember { mutableStateOf(server.elderName) }
-    var busy by remember { mutableStateOf(false) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("家人与社区（可信的人）", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text(
-            "配对后，遇到办不了的事会通知家人和社区。他们不用装应用：打开网页就能看到，并接手处理。" +
-                "只有名单里的人算数。",
-            fontSize = 15.sp,
-        )
-        OutlinedTextField(
-            elder, { elder = it; server.elderName = it },
-            label = { Text("老人称呼（家人看到的，如：妈妈）") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            address, { address = it },
-            label = { Text("服务器地址（HTTPS；本地 adb reverse 用 http://127.0.0.1:8787）") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedButton(
-            onClick = {
-                server.baseUrl = address
-                server.elderName = elder
-                busy = true
-                scope.launch {
-                    runCatching { server.pair() }
-                    busy = false
-                    tick++
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(if (busy) "正在配对…" else "配对 / 重新配对") }
-
-        if (server.pairCode.isNotBlank()) {
-            val familyUrl = server.familyUrl()
-            Text("配对码", fontSize = 16.sp)
-            Text(server.pairCode, fontSize = 34.sp, fontWeight = FontWeight.Bold)
-            Text(
-                "让家人在手机浏览器打开 $familyUrl，输入这个配对码，选自己的身份（家人/社区/邻居）。",
-                fontSize = 15.sp,
-            )
-            if (familyUrl.contains("127.0.0.1") || familyUrl.contains("localhost") || familyUrl.contains("::1")) {
-                Text(
-                    "这个地址只适合本机联调；家人远程打开网页，请改成服务器电脑可被访问的 HTTPS 地址。",
-                    fontSize = 14.sp,
-                    color = Color(0xFFC46A14),
+                    },
                 )
             }
         }
-        Text(remember(tick) { server.lastResult.ifBlank { "还没联系过服务器" } }, fontSize = 15.sp)
-        Text(
-            remember(tick) {
-                if (!server.isConfigured()) "语音识别：服务器还没配对"
-                else if (server.speechEnabled) "语音识别：可用（服务器转写，密钥不在手机上）"
-                else "语音识别：服务端未配置讯飞密钥"
-            },
-            fontSize = 15.sp,
-        )
-        OutlinedButton(
-            onClick = {
-                busy = true
-                scope.launch {
-                    runCatching { server.heartbeat("手动联系") }
-                    runCatching { server.refreshSpeechStatus() }
-                    busy = false
-                    tick++
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("现在联系一次") }
-        OutlinedButton(
-            onClick = {
-                busy = true
-                scope.launch {
-                    runCatching {
-                        server.postEvent(
-                            kind = "help",
-                            title = "${server.elderName.ifBlank { "老人" }}需要人帮忙（测试）",
-                            body = "这是一条测试求助，用来确认家人那边收得到。",
-                            context = "目标：测试家人端\\n卡在：测试按钮",
-                        )
-                    }
-                    busy = false
-                    tick++
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("发一条测试求助") }
     }
 }
+
+

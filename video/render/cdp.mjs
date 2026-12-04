@@ -1,112 +1,204 @@
-// Minimal Chrome DevTools Protocol client — no playwright, no puppeteer.
-// We only need four verbs: launch, navigate, evaluate, screenshot.
+// Minimal Chrome DevTools Protocol client.
+//
+// Chromium rather than puppeteer/playwright: the only things needed here are
+// "open page, evaluate expression, screenshot", and a pinned browser
+// dependency is one more thing that can fail to install on a render box.
 
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+/** Snapshot builds ship Chromium under different names per channel. */
+const BIN_NAMES = ['chrome', 'chromium', 'chrome-headless-shell', 'headless_shell']
+
 /**
- * GL flags for the selected backend.
- *
- *   GL_BACKEND=swiftshader (default) software, deterministic, works with no display
- *   GL_BACKEND=gl-egl               ANGLE over desktop GL through EGL (NVIDIA proprietary)
- *   GL_BACKEND=egl                  plain EGL
- *   GL_BACKEND=vulkan               ANGLE over Vulkan
- *
- * Chromium silently falls back to SwiftShader when the GPU stack is unavailable, so the
- * selected backend is not proof of what ran: render/gl-probe.mjs reports the real renderer.
+ * Where a Chromium might be. Order: explicit override, system paths, then the
+ * puppeteer/playwright caches — a render box with a browser in its cache and
+ * nothing in /usr/bin is the common case.
  */
-function glArgs() {
-  const backend = (process.env.GL_BACKEND || 'swiftshader').toLowerCase()
-  if (backend === 'swiftshader') {
-    return ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox']
-  }
-  const common = [
-    '--ignore-gpu-blocklist', '--enable-gpu', '--disable-gpu-sandbox',
-    '--enable-webgl', '--disable-software-rasterizer',
+function findChrome() {
+  const explicit = [process.env.CHROME_PATH, process.env.CHROMIUM_PATH].filter(Boolean)
+  const system = [
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/snap/bin/chromium',
   ]
-  if (backend === 'vulkan') return [...common, '--use-gl=angle', '--use-angle=vulkan', '--enable-features=Vulkan']
-  if (backend === 'egl') return [...common, '--use-gl=egl']
-  return [...common, '--use-gl=angle', '--use-angle=gl-egl']
+  for (const p of [...explicit, ...system]) {
+    if (existsSync(p)) return p
+  }
+
+  const home = process.env.HOME ?? ''
+  const caches = [
+    join(home, '.cache/puppeteer'),
+    join(home, '.cache/ms-playwright'),
+    join(home, '.cache/chromium'),
+  ]
+  for (const root of caches) {
+    if (!existsSync(root)) continue
+    for (const dir of readdirSync(root)) {
+      const base = join(root, dir)
+      for (const name of BIN_NAMES) {
+        const direct = join(base, name)
+        if (existsSync(direct)) return direct
+      }
+      // Some layouts nest one level further: chrome-linux64/chrome
+      for (const inner of readdirSync(base).slice(0, 12)) {
+        for (const name of BIN_NAMES) {
+          const nested = join(base, inner, name)
+          if (existsSync(nested)) return nested
+        }
+      }
+    }
+  }
+  return null
 }
 
-const CHROME = process.env.CHROME_BIN
-  || join(process.env.HOME, '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome')
+/**
+ * GL backend flag sets, by name.
+ *
+ * Chromium chooses its backend silently, and on a headless Linux box the choice
+ * is usually SwiftShader — a CPU rasteriser that turns this film's bloom and
+ * bokeh passes into roughly a second of work per frame. Naming the backends and
+ * letting the caller pick is the difference between a 35-minute render and a
+ * 3-minute one, and `gpuprobe.mjs` measures which is which on this machine
+ * rather than assuming.
+ */
+export const GPU_MODES = {
+  /** Whatever Chromium picks, software permitted. */
+  auto: ['--enable-unsafe-swiftshader', '--enable-features=Vulkan,UseSkiaRenderer'],
+  /** CPU rasteriser, explicitly. Correct everywhere; the slow floor. */
+  swiftshader: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  /**
+   * Integrated GPU through ANGLE's EGL backend.
+   *
+   * This is the default on a box that has one, and the reason is stability
+   * rather than speed. An iGPU draws from system memory, so it has no fixed VRAM
+   * pool to exhaust: on this machine the discrete card produced 2289 identical
+   * black frames across three workers — the kernel log filling with
+   * `NV_ERR_NO_MEMORY ... ctx_buf_pool.c:315` while the run was going — and the
+   * integrated one rendered the same region with zero failures at 56 frames/s
+   * across 8 workers. Frames from the two are byte-for-byte near-identical, so
+   * nothing about the image is being traded for this.
+   */
+  'angle-egl': [
+    '--use-gl=angle',
+    '--use-angle=gl-egl',
+    '--ignore-gpu-blocklist',
+    '--enable-gpu-rasterization',
+  ],
+  /** Discrete GPU through ANGLE's Vulkan backend. Faster, but see above. */
+  'angle-vulkan': [
+    '--use-gl=angle',
+    '--use-angle=vulkan',
+    '--ignore-gpu-blocklist',
+    '--enable-gpu-rasterization',
+  ],
+}
 
-export async function launch({ width = 1920, height = 1080, port = 9222 } = {}) {
-  const profile = mkdtempSync(join(tmpdir(), 'yl-video-'))
+export const DEFAULT_GPU = 'angle-egl'
+
+function fail(msg) {
+  throw new Error(msg)
+}
+
+export async function launch({ width, height, port, headless = true, gpu = DEFAULT_GPU, extraArgs = [] }) {
+  const profile = mkdtempSync(join(tmpdir(), 'yinling-chrome-'))
   const args = [
-    '--headless=new',
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-translate',
+    '--mute-audio',
+    '--hide-scrollbars',
+    '--force-device-scale-factor=1',
+    '--force-color-profile=srgb',
+    ...(GPU_MODES[gpu] ?? fail(`unknown gpu mode "${gpu}"; known: ${Object.keys(GPU_MODES).join(', ')}`)),
     `--window-size=${width},${height}`,
-    '--no-first-run', '--no-default-browser-check',
-    '--disable-extensions', '--disable-background-networking',
-    '--hide-scrollbars', '--mute-audio',
-    ...glArgs(),
-    'about:blank',
+    '--allow-insecure-localhost',
+    ...extraArgs,
   ]
-  const proc = spawn(CHROME, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-  const wsUrl = await new Promise((res, rej) => {
-    let buf = ''
-    const t = setTimeout(() => rej(new Error('chrome did not report a ws endpoint in 20s')), 20000)
-    proc.stderr.on('data', d => {
-      buf += d
-      const m = buf.match(/ws:\/\/[^\s]+/)
-      if (m) { clearTimeout(t); res(m[0]) }
-    })
-    proc.on('exit', c => rej(new Error(`chrome exited early (${c}): ${buf.slice(-400)}`)))
-  })
+  if (headless) args.push('--headless=new')
+  args.push('about:blank')
 
-  // The browser-level endpoint lists targets as they appear; we want the page.
-  const page = await waitForPage(port)
-  const session = await connect(page.webSocketDebuggerUrl)
-  const browserSession = await connect(wsUrl)
+  const bin = findChrome()
+  if (!bin) throw new Error('no chromium found; set CHROME_PATH to a chrome/chromium binary')
+
+  const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+  let stderr = ''
+  proc.stderr.on('data', (d) => (stderr += d))
+
+  const wsUrl = await waitForTarget(port, () => stderr)
+  const session = await connect(wsUrl)
+
   return {
-    proc, session, browserSession, profile,
+    session,
     async close() {
-      try { session.ws.close(); browserSession.ws.close() } catch {}
+      try {
+        session.close()
+      } catch {}
       proc.kill('SIGKILL')
-      try { rmSync(profile, { recursive: true, force: true }) } catch {}
+      try {
+        rmSync(profile, { recursive: true, force: true })
+      } catch {}
     },
   }
 }
 
-async function waitForPage(port) {
-  for (let i = 0; i < 100; i++) {
+async function waitForTarget(port, getStderr) {
+  const deadline = Date.now() + 30_000
+  let lastErr = null
+  while (Date.now() < deadline) {
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/list`)
-      const targets = await r.json()
-      const p = targets.find(t => t.type === 'page')
-      if (p?.webSocketDebuggerUrl) return p
-    } catch {}
-    await new Promise(r => setTimeout(r, 100))
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`)
+      const tabs = await res.json()
+      const page = tabs.find((t) => t.type === 'page')
+      if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl
+    } catch (e) {
+      lastErr = e
+    }
+    await new Promise((r) => setTimeout(r, 120))
   }
-  throw new Error('no page target')
+  throw new Error(`chromium never opened a debuggable page: ${lastErr}\n${getStderr()}`)
 }
 
-export async function connect(url) {
-  // Node 26 ships a global WebSocket; no `ws` package needed.
-  const ws = new WebSocket(url)
-  await new Promise((res, rej) => {
-    ws.onopen = res
-    ws.onerror = e => rej(new Error('ws error: ' + (e.message || 'unknown')))
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url)
+    const pending = new Map()
+    let nextId = 1
+
+    ws.addEventListener('open', () =>
+      resolve({
+        send(method, params = {}) {
+          const id = nextId++
+          return new Promise((res, rej) => {
+            pending.set(id, { res, rej, method })
+            ws.send(JSON.stringify({ id, method, params }))
+          })
+        },
+        close() {
+          try {
+            ws.close()
+          } catch {}
+        },
+      }),
+    )
+    ws.addEventListener('error', reject)
+    ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(event.data)
+      if (msg.id && pending.has(msg.id)) {
+        const { res, rej, method } = pending.get(msg.id)
+        pending.delete(msg.id)
+        if (msg.error) rej(new Error(`${method}: ${msg.error.message}`))
+        else res(msg.result)
+      }
+    })
   })
-  let id = 0
-  const pending = new Map()
-  ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data)
-    if (msg.id && pending.has(msg.id)) {
-      const { res, rej } = pending.get(msg.id)
-      pending.delete(msg.id)
-      msg.error ? rej(new Error(JSON.stringify(msg.error))) : res(msg.result)
-    }
-  }
-  const send = (method, params = {}) => new Promise((res, rej) => {
-    const myId = ++id
-    pending.set(myId, { res, rej })
-    ws.send(JSON.stringify({ id: myId, method, params }))
-  })
-  return { ws, send }
 }

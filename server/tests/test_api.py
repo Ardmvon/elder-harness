@@ -10,24 +10,14 @@ from urllib.parse import unquote
 
 import pytest
 
-from app import db, notify, watch
-from conftest import auth
-
-
-def join(client, device, name="大女儿", phone="13800000001", role="family"):
-    response = client.post(
-        "/join",
-        data={"pair_code": device["pair_code"], "name": name, "phone": phone, "role": role},
-        follow_redirects=False,
-    )
-    assert response.status_code == 303
-    return response
+from app import db, main, notify, watch
+from conftest import auth, invite, join
 
 
 def test_pairing_returns_a_token_and_code(client):
     response = client.post("/api/device/pair", json={"elder_name": "妈妈"})
     body = response.json()
-    assert body["token"] and len(body["pair_code"]) == 6
+    assert body["token"] and len(body["pair_code"]) == 8
     assert body["heartbeat_seconds"] > 0
 
 
@@ -47,10 +37,81 @@ def test_heartbeat_records_life_and_returns_the_inbox(client, device):
 def test_wrong_pair_code_is_refused(client, device):
     response = client.post(
         "/join",
-        data={"pair_code": "ZZZZZZ", "name": "陌生人", "phone": "139", "role": "family"},
+        data={"pair_code": "ZZZZZZZZ", "name": "陌生人", "phone": "139"},
     )
     assert response.status_code == 400
     assert db.circle_of(device["device_id"]) == []
+
+
+def test_a_joiner_cannot_pick_their_own_role(client, device):
+    """The old form let anyone who held a code choose 家人. The role now travels with the invite."""
+    code = invite(client, device, "neighbor")
+    response = client.post(
+        "/join",
+        data={"pair_code": code, "name": "陌生人", "phone": "139", "role": "family"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert [member["role"] for member in db.circle_of(device["device_id"])] == ["neighbor"]
+
+
+def test_repeated_wrong_codes_are_throttled(client, device):
+    for _ in range(main.JOIN_MAX_FAILURES):
+        response = client.post("/join", data={"pair_code": "ZZZZZZZZ", "name": "陌生人", "phone": "139"})
+        assert response.status_code == 400
+
+    blocked = client.post("/join", data={"pair_code": "ZZZZZZZZ", "name": "陌生人", "phone": "139"})
+    assert blocked.status_code == 429
+    # A correct code does not get through either while the throttle is on: a guesser learns nothing
+    # from the difference between "wrong" and "right but throttled".
+    known = client.post(
+        "/join",
+        data={"pair_code": invite(client, device, "family"), "name": "大女儿", "phone": "13800000001"},
+    )
+    assert known.status_code == 429
+
+
+@pytest.mark.parametrize("invite_role", ["community", "neighbor"])
+def test_lower_role_invite_cannot_reuse_a_family_phone(client, device, invite_role):
+    join(client, device, phone="13800000001", role="family")
+    family_member = db.circle_of(device["device_id"])[0]
+    client.cookies.clear()
+    response = client.post(
+        "/join",
+        data={
+            "pair_code": invite(client, device, invite_role),
+            "name": "其他人",
+            "phone": family_member["phone"],
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 403
+    assert "session" not in response.cookies
+    assert "session" not in client.cookies
+    assert db.circle_of(device["device_id"]) == [family_member]
+    assert client.post("/family/message", data={"text": "越权留言"}, follow_redirects=False).status_code == 303
+    assert db.pending_for_device(device["device_id"]) == []
+
+
+def test_same_role_invite_reuses_the_member_without_duplicating_it(client, device):
+    join(client, device, phone="13800000001", role="family")
+    original = db.session_member(client.cookies.get("session"))
+    client.cookies.clear()
+    join(client, device, phone="13800000001", role="family")
+    restored = db.session_member(client.cookies.get("session"))
+    assert restored["id"] == original["id"]
+    assert restored["role"] == "family"
+    assert len(db.circle_of(device["device_id"])) == 1
+
+
+def test_invite_needs_the_device_token_and_a_known_role(client, device):
+    assert client.post("/api/device/invite", json={"role": "family"}).status_code == 401
+    assert client.post(
+        "/api/device/invite", json={"role": "family"}, headers=auth(device)
+    ).status_code == 200
+    assert client.post(
+        "/api/device/invite", json={"role": "root"}, headers=auth(device)
+    ).status_code == 400
 
 
 def test_family_sees_the_elder_and_the_timeline(client, device):
@@ -209,7 +270,7 @@ def test_community_sees_that_help_is_needed_but_not_the_context(client, device):
 
     other = client.post(
         "/join",
-        data={"pair_code": device["pair_code"], "name": "张网格员", "phone": "13800000002", "role": "community"},
+        data={"pair_code": invite(client, device, "community"), "name": "张网格员", "phone": "13800000002"},
         follow_redirects=False,
     )
     community = _CookieClient(other.cookies)
@@ -226,7 +287,7 @@ class _CookieClient:
 
         from app import main
 
-        self._client = TestClient(main.app)
+        self._client = TestClient(main.app, client=("127.0.0.1", 50000))
         for key, value in cookies.items():
             self._client.cookies.set(key, value)
 
@@ -283,7 +344,7 @@ def test_summary_shape_is_stable(client, device):
     body = client.get(f"/api/devices/{device['device_id']}/summary").json()
     assert body["elder_name"] == "妈妈"
     assert [member["role"] for member in body["circle"]] == ["family"]
-    assert re.fullmatch(r"[A-HJ-NP-Z2-9]{6}", device["pair_code"])  # no I/O/0/1 look-alikes
+    assert re.fullmatch(r"[A-HJ-NP-Z2-9]{8}", device["pair_code"])  # no I/O/0/1 look-alikes
 
 
 
@@ -345,6 +406,7 @@ def test_frame_shapes_for_both_protocol_styles():
 
     new = json.loads(speech.frame_for(speech.STYLE_NEW, "appid", b"\x01\x02", 2, 9))
     assert new["header"]["app_id"] == "appid" and new["header"]["status"] == 2
+    assert new["parameter"]["iat"]["domain"] == "spark_asr_v2"
     assert new["payload"]["audio"]["sample_rate"] == 16000
     assert new["payload"]["audio"]["seq"] == 9
 

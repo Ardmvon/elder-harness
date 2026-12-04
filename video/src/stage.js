@@ -1,479 +1,488 @@
-// The stage: one scene, one camera rig, one clock.
+// The stage: renderer, post chain, camera rig.
 //
-// Everything in this film obeys a single rule — the picture at time T depends
-// only on T. No `+=` velocities, no state carried between frames. That is what
-// makes offline frame extraction and live preview produce the same film, and
-// it is why every shot's update() takes t rather than dt.
+// One camera, one world. Chapters do not cut between scenes — they occupy
+// regions of a single continuous space, and the camera travels between them.
+// That is the whole reason the film can be 4 minutes without a single hard cut:
+// there is never a "new scene" to cut to.
 
 import * as THREE from 'three'
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
-import { Presentation } from './presentation.js'
-import { installLighting } from './lighting.js'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
+import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js'
+import { BokehPass } from 'three/examples/jsm/postprocessing/BokehPass.js'
+import { C, rgb } from './palette.js'
+import { clamp, EASE, hash11, lerp, smooth01 } from './ease.js'
+import { Studio } from './studio.js'
 
-export class Stage {
-  constructor({ width = 1920, height = 1080 } = {}) {
-    this.width = width
-    this.height = height
-
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-      // Offline rendering wants the real thing: no context loss on long runs.
-      preserveDrawingBuffer: false,
-    })
-    this.renderer.setSize(width, height, false)
-    this.renderer.setPixelRatio(1)
-    this.renderer.setClearColor(0x0e1418, 1)
-    // Tone mapping and sRGB encoding are done OUR way, in the lens pass (see LENS_SHADER).
-    // Letting three do it through OutputPass double-encoded everything: a mid grey came out
-    // at 198 instead of 128, and the film's near-black background at 55 instead of 14. That
-    // single mismatch is why the whole picture looked washed and flat.
-    this.renderer.toneMapping = THREE.NoToneMapping
-    this.renderer.toneMappingExposure = 1.0
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace
-    document.body.appendChild(this.renderer.domElement)
-
-    this.scene = new THREE.Scene()
-    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 200)
-    this.camera.position.set(0, 0, 6)
-
-    // The subtitle/overlay camera: an orthographic view 2 units tall, so text
-    // plates can be positioned in readable units instead of world units.
-    const halfH = 1
-    const halfW = (width / height) * halfH
-    this.overlay = new THREE.Scene()
-    this.overlayCam = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, -10, 10)
-    this.overlayHalfW = halfW
-    this.overlayHalfH = halfH
-
-    // Chapter headings, bilingual subtitles, letterbox and hit flashes. Owned by the
-    // stage (not by any shot) so a cut can never take the film's voice off screen.
-    this.presentation = new Presentation(this)
-
-    // Post. This is the difference between "a 3D render" and "a film": shot 1 looked finished
-    // and shots 2-3 looked pasted on, and the missing chain was here — bloom to make the light
-    // bleed, aberration and vignette to give the frame a lens, grain to stop the flat areas
-    // from banding. UI plates opt out of tone mapping per material, so the screen and the
-    // subtitles stay exactly the colour they were authored as.
-    this.composer = new EffectComposer(this.renderer)
-    this.composer.setSize(width, height)
-    this.renderPass = new RenderPass(this.scene, this.camera)
-    this.composer.addPass(this.renderPass)
-    // Weak on purpose, and overridable from the URL (?bloom=0&haze=0) so a shot can be
-    // diagnosed one layer at a time without editing code.
-    const params = new URLSearchParams(globalThis.location?.search || '')
-    const bloomStrength = Number(params.get('bloom') ?? 0.30)
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(width, height), bloomStrength, 0.62, 0.86)
-    this.composer.addPass(this.bloom)
-    this.lens = new ShaderPass(LENS_SHADER)
-    this.composer.addPass(this.lens)   // last pass: tone maps and encodes to sRGB itself
-
-    // ---- the backdrop ---------------------------------------------------------------
-    //
-    // A fullscreen quad, drawn first, that paints the background colour in LINEAR space.
-    //
-    // It exists because three writes the *clear* colour through
-    // `getUnlitUniformColorSpace(renderer)`, and when the RenderPass clears its HalfFloat
-    // target that path still lands on sRGB — so the background was written as sRGB into a
-    // linear buffer and then encoded a second time. Measured: the designed #0E1418 came out
-    // at (55,72,81), and #808080 came out at 198 instead of 128. A backdrop mesh goes through
-    // the ordinary material path, so it is linear and correct, and the clear stops mattering.
-    this.bgMat = new THREE.MeshBasicMaterial({ color: 0x0e1418, depthTest: false, depthWrite: false })
-    this.bgMat.toneMapped = false
-    this.bgQuad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.bgMat)
-    this.bgQuad.renderOrder = -10000
-    this.bgQuad.frustumCulled = false
-    this.scene.add(this.bgQuad)
-    this._bgColor = new THREE.Color()
-
-    // ---- motion blur (offline export only; the preview stays single-sample).
-    //
-    // Each sub-frame is rendered through the exact single-frame path (the one that has been
-    // looked at for weeks), then averaged on a 2D canvas with `lighter` at 1/K, and the
-    // average is uploaded back and the overlay drawn over it. Averaging the *finished*
-    // frames instead of accumulating WebGL targets is a deliberate choice: three rewrites a
-    // target's output colour space and blend state in ways that silently scaled the
-    // accumulation to ~20% here, and a path whose output can be compared against the
-    // single-frame render pixel for pixel is worth more than one that is theoretically
-    // nicer. The blur is real (sub-frames at different times) and it cannot be wrong.
-    this.fsGeom = new THREE.BufferGeometry()
-    this.fsGeom.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
-    this.fsGeom.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2))
-    this.fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
-
-    // Sub-pixel jitter for the sub-frames (the reference film's table): the average then
-    // anti-aliases as well as blurs. Centred at use so it never drifts the frame.
-    this.jitter = [
-      [0.5, 0.5], [0.25, 0.75], [0.75, 0.25], [0.125, 0.625],
-      [0.625, 0.125], [0.375, 0.375], [0.875, 0.875], [0.0625, 0.5625],
-    ]
-    this.accum2d = document.createElement('canvas')
-    this.accum2d.width = width
-    this.accum2d.height = height
-    this.accum2dCtx = this.accum2d.getContext('2d')
-    // NoColorSpace on purpose: the accumulation canvas already holds display-referred
-    // values, and tagging it sRGB makes three upload it as an SRGB8_ALPHA8 texture, which
-    // the GPU decodes to linear on sample — the blit then came back at 46% brightness.
-    this.accumTex = new THREE.CanvasTexture(this.accum2d)
-    this.accumTex.minFilter = THREE.LinearFilter
-    this.accumTex.generateMipmaps = false
-
-    // Real materials (metal, glass) need light and an environment; everything that does not
-    // opt in keeps its MeshBasicMaterial and is unaffected.
-    installLighting(this)
-
-    this.shots = new Map()
-    this.active = null
-
-    // Scratch space for shots: cross-shot objects (the phone slab, the accessibility
-    // tree, the subtitle plate) live here so one shot can hand something to the next.
-    this.userData = {}
-  }
-
-  add(shot) {
-    this.shots.set(shot.name, shot)
-    shot.build?.(this)
-    return shot
-  }
-
-  /**
-   * Install the edit's text and hit data. The timeline aggregates it from the shots'
-   * own metadata, so a shot carries its chapter heading, bilingual subtitles and
-   * sound cues next to the code that draws it.
-   */
-  setFilm(film) {
-    this.film = film
-    this.presentation.setFilm(film)
-  }
-
-  /** A crossfade between shots; the outgoing shot is torn down at the midpoint. */
-  cutTo(name) {
-    if (this.active?.teardown) this.active.teardown(this)
-    // Nothing may leak from one shot into the next. Shot 1 adds its wordmark directly to the
-    // scene (not to its spiral group) and its teardown only hid the group, so the giant title
-    // stayed on screen over shots 2 and 3. Hiding everything and emptying the overlay here
-    // makes that whole class of mistake impossible instead of merely fixing this instance.
-    this.clearFrame()
-    this.active = this.shots.get(name)
-    if (!this.active) throw new Error(`no shot named ${name}`)
-    this.active.enter?.(this)
-  }
-
-  /**
-   * Hide every scene object. The overlay is deliberately NOT touched.
-   *
-   * All shots are built up front and each one puts its subtitle straight into the
-   * overlay. Emptied here on every cut, that overlay wipe detached the subtitles before
-   * they were ever shown, so the film ran with no subtitles at all and no error. A shot
-   * now owns its overlay children and removes them in teardown().
-   */
-  clearFrame() {
-    for (const child of this.scene.children) child.visible = false
-  }
-
-  /**
-   * Render exactly one moment.
-   *
-   * `opts.samples` is 1 (preview), a count, or 'auto' (the shot's own `mb`). Anything above 1
-   * runs the motion-blur path: sub-frames spread over `shutter` x 1/fps around t, averaged
-   * before the overlay is drawn. The film is still a pure function of t — a sub-frame is just
-   * a different t.
-   */
-  renderAt(t, opts = {}) {
-    const shot = this.shotAt(t)
-    const auto = opts.samples === 'auto'
-    const k = auto ? Math.max(1, Math.round(shot.mb ?? 1)) : Math.max(1, Math.round(opts.samples ?? 1))
-    const shutter = opts.shutter ?? 0.5
-    const fps = opts.fps ?? 60
-    if (k <= 1) {
-      this.prepare(t)
-      this.drawFrame(t)
-      return
-    }
-    this.drawBlurred(t, k, shutter, fps)
-  }
-
-  /** Select the shot for `t`, advance it and the presentation, apply the hit shake. */
-  prepare(t) {
-    const shot = this.shotAt(t)
-    if (shot !== this.active) this.cutTo(shot.name)
-    shot.update?.(this, t - shot.start, t)
-
-    // The film's voice advances with the same clock as the scene. HITS kick the camera
-    // (the world) but never the type: a shaking subtitle is an unreadable subtitle.
-    this.presentation.update(t)
-    const sh = this.presentation.shake
-    if (sh && (sh[0] || sh[1])) {
-      this.camera.position.x += sh[0]
-      this.camera.position.y += sh[1]
-    }
-    return shot
-  }
-
-  /** One sub-frame, the way the preview has always drawn it. */
-  /** Put the backdrop one unit in front of the camera, sized to cover the frame. */
-  placeBackdrop() {
-    this.bgQuad.visible = true
-    const d = 1.0
-    const h = 2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * d * 1.2
-    const w = h * (this.width / this.height) * 1.2
-    this.bgQuad.position.copy(this.camera.position)
-    this.bgQuad.quaternion.copy(this.camera.quaternion)
-    this.bgQuad.translateZ(-d)
-    this.bgQuad.scale.set(w, h, 1)
-    // the shots still drive the background through setClearColor(); take it from there
-    this.renderer.getClearColor(this._bgColor)
-    this.bgMat.color.copy(this._bgColor)
-  }
-
-  drawFrame(t) {
-    // Grain and aberration are seeded from the time, never from Math.random(), so the same
-    // frame is produced in every run.
-    this.lens.uniforms.uTime.value = t
-
-    // Two passes, by layer.
-    //
-    //   layer 0  the world: the set, the light sculptures, the glows. It goes through the
-    //            composer, because bloom and grain are what make those layers read as light.
-    //   layer 1  interface: the phone's screen, cards, labels, the wordmark. Rendered after
-    //            the composer straight to the canvas, in the colours they were authored in.
-    this.camera.layers.set(0)
-    this.composer.renderToScreen = true
-    // three encodes the clear colour to `renderer.outputColorSpace` even when it is clearing
-    // a linear HDR target, so a #0E1418 background was written as its sRGB value and then
-    // encoded again — the film's blacks sat at 55 instead of 14 and the picture read as flat
-    // grey. Rendering the composer with a linear output space makes the clear linear, which is
-    // what a HalfFloat target expects. Materials targeting a render target already compile
-    // with the working colour space, so this changes no shader.
-    const prevOCS = this.renderer.outputColorSpace
-    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
-    this.composer.render()
-    this.renderer.outputColorSpace = prevOCS
-
-    this.camera.layers.set(1)
-    this.renderer.autoClear = false
-    this.renderer.clearDepth()
-    this.renderer.render(this.scene, this.camera)
-
-    this.drawOverlay()
-    this.camera.layers.enable(0)
-    this.camera.layers.enable(1)
-  }
-
-  /**
-   * Chapters, subtitles, letterbox and flashes, crisp above everything.
-   *
-   * Owns autoClear itself: the caller may have just blitted the accumulated frame, and
-   * `renderer.render` with autoClear left true clears the colour buffer first — which
-   * silently replaced the whole frame with the overlay on black.
-   */
-  drawOverlay() {
-    this.renderer.autoClear = false
-    this.renderer.clearDepth()
-    this.renderer.render(this.overlay, this.overlayCam)
-    this.renderer.autoClear = true
-  }
-
-  /** Copy a texture straight to the canvas, raw (debug and final presentation). */
-  blitTexture(tex) {
-    if (!this.copyMat) {
-      this.copyMat = new THREE.RawShaderMaterial({
-        uniforms: { tDiffuse: { value: null } },
-        vertexShader: `precision highp float; attribute vec3 position; attribute vec2 uv; varying vec2 vUv;
-          void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-        fragmentShader: `precision highp float; uniform sampler2D tDiffuse; varying vec2 vUv;
-          void main(){ gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }`,
-        depthTest: false, depthWrite: false,
-      })
-      this.copyMesh = new THREE.Mesh(this.fsGeom, this.copyMat)
-      this.copyMesh.frustumCulled = false
-    }
-    // No clear and no clear-colour change: the fullscreen triangle covers the frame, and the
-    // film's backgrounds come from the shots' own clear colour. Leaving black behind here
-    // darkened every later frame (a shot sets its clear colour once, in enter()).
-    const prevAuto = this.renderer.autoClear
-    this.copyMat.uniforms.tDiffuse.value = tex
-    this.renderer.setRenderTarget(null)
-    this.renderer.autoClear = false
-    this.renderer.render(this.copyMesh, this.fsCam)
-    this.renderer.autoClear = prevAuto
-  }
-
-  /** Render one sub-frame to the canvas: world through post, then the interface over it. */
-  drawSceneToCanvas(t) {
-    this.placeBackdrop()
-    this.lens.uniforms.uTime.value = t
-    this.camera.layers.set(0)
-    this.composer.renderToScreen = true
-    this.composer.render()
-    this.camera.layers.set(1)
-    this.renderer.autoClear = false
-    this.renderer.clearDepth()
-    this.renderer.render(this.scene, this.camera)
-    this.renderer.autoClear = true
-  }
-
-  /**
-   * Motion blur: K sub-frames spread over the shutter, averaged.
-   *
-   * A sub-frame that lands in a different shot is pulled back to t: a cut must not be blurred
-   * across, which is the one thing that reads as a mistake rather than as motion. The overlay
-   * (chapters, subtitles) is drawn once, at the frame's own time, crisp.
-   */
-  drawBlurred(t, k, shutter, fps) {
-    const base = this.shotAt(t)
-
-    // Centred jitter offsets, so the average never shifts the frame by a fraction of a pixel.
-    const js = []
-    for (let i = 0; i < k; i++) {
-      const j = this.jitter[i % this.jitter.length]
-      js.push([j[0] - 0.5, j[1] - 0.5])
-    }
-    const mx = js.reduce((a, j) => a + j[0], 0) / k
-    const my = js.reduce((a, j) => a + j[1], 0) / k
-    for (const j of js) { j[0] -= mx; j[1] -= my }
-
-    const ctx = this.accum2dCtx
-    ctx.setTransform(1, 0, 0, 1, 0, 0)
-    ctx.globalCompositeOperation = 'source-over'
-    ctx.globalAlpha = 1
-    ctx.clearRect(0, 0, this.width, this.height)
-    ctx.globalCompositeOperation = 'lighter'
-    ctx.globalAlpha = 1 / k
-
-    for (let i = 0; i < k; i++) {
-      let tk = Math.max(0, t + ((i + 0.5) / k - 0.5) * shutter / fps)
-      if (this.shotAt(tk) !== base) tk = t
-      this.prepare(tk)
-
-      // Sub-pixel camera jitter, in world units at the subject's distance.
-      const dist = Math.max(0.5, this.camera.position.length())
-      const px = (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * dist) / this.height
-      this.camera.position.x += js[i][0] * px
-      this.camera.position.y += js[i][1] * px
-
-      this.drawSceneToCanvas(tk)
-      ctx.drawImage(this.renderer.domElement, 0, 0)
-    }
-    ctx.globalCompositeOperation = 'source-over'
-    ctx.globalAlpha = 1
-
-    // The average back to the WebGL canvas, then the overlay at the frame's own time.
-    this.accumTex.needsUpdate = true
-    this.blitTexture(this.accumTex)
-    this.presentation.update(t)
-    this.drawOverlay()
-    this.camera.layers.enable(0)
-    this.camera.layers.enable(1)
-  }
-
-  shotAt(t) {
-    let best = null
-    for (const s of this.shots.values()) {
-      if (t >= s.start - 1e-6 && (!best || s.start > best.start)) best = s
-    }
-    return best
-  }
-}
-
-/** A shot is a named segment of the timeline with build/enter/update/teardown. */
-export function defineShot({ name, start, duration, build, enter, update, teardown, labels, ...extra }) {
-  // `...extra` carries the film metadata a shot declares about itself: its chapter
-  // heading, bilingual subtitles, sound cues, motion-blur budget and hits.
-  return { name, start, duration, end: start + duration, build, enter, update, teardown, labels, ...extra }
-}
-
-/** Release geometry, materials and their textures for an object tree. */
-function disposeTree(root) {
-  root.traverse((o) => {
-    o.geometry?.dispose?.()
-    if (!o.material) return
-    const materials = Array.isArray(o.material) ? o.material : [o.material]
-    for (const m of materials) {
-      m.map?.dispose?.()
-      m.dispose?.()
-    }
-  })
-}
+export const WIDTH = 1920
+export const HEIGHT = 1080
 
 /**
- * The lens: chromatic aberration toward the edges, a vignette, and fine grain.
+ * Grade shader. Applied last, after bloom.
  *
- * All three are deliberately small. They are here to make a flat dark frame read as
- * photographed, not to be noticed.
+ * This is the single biggest lever on whether the render reads as "WebGL demo"
+ * or "film": slight tone curve, a vignette, film grain that is a pure function
+ * of (x, y, t) so it stays deterministic, and a whisper of chromatic aberration
+ * that grows toward the frame edge.
  */
-const LENS_SHADER = {
+const GradeShader = {
   uniforms: {
     tDiffuse: { value: null },
     uTime: { value: 0 },
-    uVignette: { value: 0.62 },
-    uGrain: { value: 0.016 },
-    uAberration: { value: 0.0022 },
+    uVignette: { value: 0.38 },
+    uGrain: { value: 0.0015 },
+    uAberration: { value: 0.00012 },
+    uLift: { value: new THREE.Vector3(...rgb(C.floor)) },
+    uExposure: { value: 1.0 },
+    uFade: { value: 1.0 },
   },
-  vertexShader: /* glsl */`
+  vertexShader: /* glsl */ `
     varying vec2 vUv;
     void main() {
       vUv = uv;
       gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
   `,
-  fragmentShader: /* glsl */`
+  fragmentShader: /* glsl */ `
+    precision highp float;
     uniform sampler2D tDiffuse;
-    uniform float uTime, uVignette, uGrain, uAberration;
+    uniform float uTime;
+    uniform float uVignette;
+    uniform float uGrain;
+    uniform float uAberration;
+    uniform float uExposure;
+    uniform float uFade;
+    uniform vec3 uLift;
     varying vec2 vUv;
 
     float hash(vec2 p) {
-      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-    }
-
-    // A shoulder, not ACES. Below k this is the identity, so the colours the film was
-    // designed in survive exactly — an ACES curve crushes #0E1418 to near black and takes the
-    // whole blue-grey depth of the set with it. Above k it rolls off smoothly, and very bright
-    // values desaturate toward white. (Same curve as the reference project's shoulder().)
-    vec3 shoulder(vec3 x) {
-      const float k = 0.72;
-      vec3 y = mix(x, k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k))), step(k, x));
-      float over = max(max(x.r, x.g), x.b);
-      return mix(y, vec3(1.0), smoothstep(2.0, 12.0, over) * 0.85);
-    }
-
-    vec3 linearToSRGB(vec3 c) {
-      c = clamp(c, 0.0, 1.0);
-      vec3 s = step(vec3(0.0031308), c);
-      return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, s);
+      p = fract(p * vec2(233.34, 851.73));
+      p += dot(p, p + 23.45);
+      return fract(p.x * p.y);
     }
 
     void main() {
-      vec2 c = vUv - 0.5;
+      vec2 uv = vUv;
+      vec2 c = uv - 0.5;
       float r2 = dot(c, c);
 
-      // Aberration grows with distance from the axis, like a real lens.
-      float k = uAberration * (0.30 + r2 * 2.4);
+      // Radial chromatic aberration, zero at centre so the focal subject stays
+      // razor sharp and only the corners separate.
+      vec2 off = c * uAberration * (0.35 + r2 * 2.6);
       vec3 col;
-      col.r = texture2D(tDiffuse, vUv + c * k).r;
-      col.g = texture2D(tDiffuse, vUv).g;
-      col.b = texture2D(tDiffuse, vUv - c * k).b;
+      col.r = texture2D(tDiffuse, uv + off).r;
+      col.g = texture2D(tDiffuse, uv).g;
+      col.b = texture2D(tDiffuse, uv - off).b;
 
-      col *= 1.0 - uVignette * smoothstep(0.10, 0.80, r2);
+      col *= uExposure;
 
-      float g = hash(vUv * vec2(1920.0, 1080.0) + uTime * 60.0) - 0.5;
-      col += g * uGrain;
+      // Filmic shoulder: keeps highlights from clipping flat white, which is
+      // what makes a phone screen read as a light source rather than a rectangle.
+      col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
 
-      // ---- highlight roll-off only ------------------------------------------------
-      //
-      // The sRGB encode is NOT done here. three already converts a ShaderPass's output when
-      // it renders to the canvas, and doing it here as well encoded the frame twice: the
-      // designed #0E1418 came out at (66,79,87) instead of (14,20,24), and #808080 at 189
-      // instead of 128 — every dark frame was lifted and the film read as flat grey. This
-      // pass only rolls off the highlights (an identity below 0.72, so the designed colours
-      // survive exactly) and leaves the encode to the renderer.
-      col = shoulder(col);
+      // Shadow lift toward the room's own colour, so black is never a dead hole.
+      // Applied as an additive floor rather than a mix, which keeps the lift
+      // independent of the pixel's own value and stops the deep background from
+      // banding — a mix against near-zero is where the dither pattern shows.
+      float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col += uLift * 0.055 * (1.0 - smoothstep(0.0, 0.30, lum));
+
+      // Vignette, gentle and off-centre so it does not look like a lens preset.
+      float v = 1.0 - uVignette * smoothstep(0.18, 0.86, r2 * 1.95);
+      col *= v;
+
+      // Grain. Deterministic in (x, y, time) — a frame renders the same twice.
+      // Scaled by local luma so it never lifts a black frame into visible noise:
+      // grain belongs on the mid-tones, not in the shadows.
+      float g = hash(floor(uv * vec2(1920.0, 1080.0)) + vec2(uTime * 91.7, uTime * 47.3));
+      col += (g - 0.5) * uGrain * mix(0.15, 1.0, smoothstep(0.0, 0.25, dot(col, vec3(0.333))));
+
+      col *= uFade;
       gl_FragColor = vec4(col, 1.0);
     }
   `,
+}
+
+export class Stage {
+  constructor(canvas) {
+    this.canvas = canvas
+    const parameters = new URLSearchParams(location.search)
+    this.offline = parameters.get('offline') === '1'
+    this.renderScale = Number(parameters.get('renderScale') ?? 1)
+    if (!Number.isFinite(this.renderScale) || this.renderScale < 1 || this.renderScale > 2) throw new Error('renderScale 必须介于 1 和 2 之间')
+    this.renderWidth = Math.round(WIDTH * this.renderScale / 2) * 2
+    this.renderHeight = Math.round(HEIGHT * this.renderScale / 2) * 2
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      alpha: false,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true, // toDataURL reads the buffer after the draw
+    })
+    this.renderer.setPixelRatio(1)
+    this.renderer.setSize(this.renderWidth, this.renderHeight, false)
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.toneMapping = THREE.NoToneMapping // the grade pass owns the curve
+    this.renderer.setClearColor(C.backdropDeep, 1)
+    this.renderer.debug.onShaderError = (context, program, vertex, fragment) => {
+      window.__error = ['Shader compilation failed', context.getProgramInfoLog(program), context.getShaderInfoLog(vertex), context.getShaderInfoLog(fragment)].filter(Boolean).join('\n')
+    }
+
+    // A lost WebGL context does not throw. `toDataURL` simply returns a black
+    // image, `renderer.render` quietly does nothing, and an offline render keeps
+    // "succeeding" for thousands of frames — this is exactly how the first full
+    // render of this film produced 1800 black frames from one worker and still
+    // exited 0. Publishing the state lets the renderer notice and re-do the work
+    // on a fresh context instead of shipping the black.
+    this.contextLost = false
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault()
+      this.contextLost = true
+      window.__error = 'WebGL context lost'
+    })
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false
+    })
+
+    this.scene = new THREE.Scene()
+    this.scene.fog = new THREE.FogExp2(C.backdropDeep, 0.030)
+
+    this.camera = new THREE.PerspectiveCamera(34, WIDTH / HEIGHT, 0.1, 200)
+
+    // world: everything the camera travels past.
+    this.world = new THREE.Group()
+    this.scene.add(this.world)
+
+    // rig: the camera's own group, so camera motion composes cleanly with a
+    // handheld offset that is applied on top rather than fighting it.
+    this.rig = new THREE.Group()
+    this.scene.add(this.rig)
+    this.rig.add(this.camera)
+
+    // overlay: subtitles, and anything else that must survive the post chain
+    // untouched.
+    //
+    // This exists because the composer's depth-of-field pass renders the whole
+    // scene with an override material to build its depth buffer — and a
+    // subtitle, which lives 1.9 units in front of a camera focused at 7, is
+    // therefore blurred as if it were a close foreground object. Bloom and film
+    // grain hurt it too. Drawing the strip in its own orthographic space *after*
+    // the composer is the only way to guarantee the type stays at full
+    // resolution, and it makes "56px" mean 56 real pixels.
+    this.overlay = new THREE.Scene()
+    this.overlayCam = new THREE.OrthographicCamera(-WIDTH / 2, WIDTH / 2, HEIGHT / 2, -HEIGHT / 2, -1000, 1000)
+    this.overlayCam.position.z = 10
+
+    this._buildEnvironment()
+    this._buildPost()
+  }
+
+  /**
+   * The room. Not geometry the viewer should notice — its job is to give the
+   * glass, the water-like floor and the fog something to reflect and fade into.
+   */
+  _buildEnvironment() {
+    this.studio = new Studio(this.scene, this.world)
+    this.floor = this.studio.floor
+
+    // A single soft key light, high and behind the camera's left shoulder, plus
+    // a cool rim from far right. Two lights, no more: every extra source adds a
+    // second set of specular highlights and the phone stops reading as one object.
+    const key = new THREE.DirectionalLight(0xdfeaf2, 1.75)
+    key.position.set(-4.2, 6.5, 3.4)
+    this.scene.add(key)
+
+    const rim = new THREE.DirectionalLight(0x4d7f9c, 1.35)
+    rim.position.set(5.6, 3.2, -5.8)
+    this.scene.add(rim)
+
+    const fill = new THREE.HemisphereLight(0x8fa6b4, 0x0a1014, 0.70)
+    this.scene.add(fill)
+
+    // Env map from a tiny procedural gradient — gives the metal something to
+    // reflect without shipping an HDR file.
+    const pmrem = new THREE.PMREMGenerator(this.renderer)
+    const envScene = makeEnvScene()
+    this.envRT = pmrem.fromScene(envScene, 0.025)
+    this.scene.environment = this.envRT.texture
+    pmrem.dispose()
+
+    this.scene.add(new THREE.AmbientLight(0x2a343a, 0.35))
+  }
+
+  _buildPost() {
+    // No MSAA render target here.
+    //
+    // EffectComposer's default target has no `samples`, which does leave the 3D
+    // geometry aliased. A 4x multisampled HalfFloat target was measured on this
+    // machine before being rejected: a single-frame render went from ~2s to
+    // ~120s, and it asks for four times the memory of the target it replaces —
+    // the same memory the parallel renderer runs out of when it drops frames to
+    // black. Edge quality is worth having; not at that price, and not by making
+    // an already fragile render more fragile.
+    this.composer = new EffectComposer(this.renderer)
+    this.composer.setSize(this.renderWidth, this.renderHeight)
+
+    this.renderPass = new RenderPass(this.scene, this.camera)
+    this.composer.addPass(this.renderPass)
+
+    // Depth of field, driven per frame from the camera's focus distance. Kept
+    // narrow: this is product/film photography, where the subject is the plane
+    // of the phone and everything else is deliberately out of focus.
+    this.bokeh = new BokehPass(this.scene, this.camera, {
+      focus: 8.0,
+      aperture: 0.0016,
+      maxblur: 0.006,
+      width: this.renderWidth,
+      height: this.renderHeight,
+    })
+    this.composer.addPass(this.bokeh)
+
+    // Bloom.
+    //
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(this.renderWidth, this.renderHeight), 0.38, 0.38, 1.10)
+    this.composer.addPass(this.bloom)
+
+    this.antialias = new ShaderPass({
+      ...FXAAShader,
+      uniforms: { ...FXAAShader.uniforms, uBlend: { value: 0 } },
+      fragmentShader: FXAAShader.fragmentShader
+        .replace('uniform vec2 resolution;', 'uniform vec2 resolution; uniform float uBlend;')
+        .replace('gl_FragColor = ApplyFXAA( tDiffuse, resolution.xy, vUv );', 'if (uBlend <= 0.0) { gl_FragColor = texture2D(tDiffuse, vUv); return; } gl_FragColor = mix(texture2D(tDiffuse, vUv), ApplyFXAA(tDiffuse, resolution.xy, vUv), uBlend);'),
+    })
+    this.antialias.uniforms.resolution.value.set(1 / this.renderWidth, 1 / this.renderHeight)
+    this.composer.addPass(this.antialias)
+
+    this.grade = new ShaderPass(GradeShader)
+    this.composer.addPass(this.grade)
+
+    // OutputPass does the linear -> sRGB encode and must be last.
+    this.output = new OutputPass()
+    this.output.enabled = !this.offline
+    this.composer.addPass(this.output)
+    if (this.offline) {
+      this.composer.renderToScreen = false
+      this.captureTarget = new THREE.WebGLRenderTarget(this.renderWidth, this.renderHeight, { depthBuffer: false, stencilBuffer: false })
+      this.captureTarget.texture.name = 'offline-frame'
+    }
+  }
+
+  /** Uniform handle for the film clock, so grain animates without a global. */
+  setTime(t) {
+    this.grade.uniforms.uTime.value = t
+    const finish = smooth01(t, 102, 4)
+    this.antialias.uniforms.uBlend.value = this.renderScale > 1 ? 0.18 : 0.82
+    this.grade.uniforms.uGrain.value = lerp(0.0015, 0.0012, finish)
+    this.grade.uniforms.uAberration.value = 0.00012
+    this.grade.uniforms.uVignette.value = lerp(0.25, 0.22, finish)
+    this.studio.update(t)
+  }
+
+  setFocus(distance, aperture = 0.0016, maxblur = 0.006) {
+    this.bokeh.uniforms.focus.value = distance
+    this.bokeh.uniforms.aperture.value = aperture
+    this.bokeh.uniforms.maxblur.value = maxblur
+  }
+
+  setExposure(v) {
+    this.grade.uniforms.uExposure.value = v
+  }
+
+  setFade(v) {
+    this.grade.uniforms.uFade.value = v
+  }
+
+  render() {
+    this.composer.render()
+    if (this.offline) this.renderer.setRenderTarget(this.composer.readBuffer)
+
+    // The overlay goes on last and outside the post chain, so the depth-of-field,
+    // bloom and grain passes never touch it.
+    //
+    // `autoClear` off keeps the composer's colour; `clearDepth` on top of that is
+    // what makes the overlay actually appear. The composer leaves its own depth
+    // values in the buffer from the passes it ran, and the subtitle quads — which
+    // test depth by default — are rejected against them. The symptom is specific
+    // and easy to misread: the objects are in the scene graph, their opacity is
+    // correct, and nothing is drawn.
+    this.renderer.autoClear = false
+    this.renderer.clearDepth()
+    this.renderer.render(this.overlay, this.overlayCam)
+    this.renderer.autoClear = true
+    if (this.offline) {
+      this.output.renderToScreen = false
+      this.output.render(this.renderer, this.captureTarget, this.composer.readBuffer)
+      this.renderer.setRenderTarget(null)
+    }
+  }
+}
+
+/**
+ * A gradient sphere used as the environment. Two stops: warm above, cool dark
+ * below, plus a soft bright band that reads as a window on curved metal.
+ */
+function makeEnvScene() {
+  const scene = new THREE.Scene()
+  const geo = new THREE.SphereGeometry(12, 32, 24)
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      uTop: { value: new THREE.Color(0x3d5566) },
+      uBottom: { value: new THREE.Color(0x080c10) },
+      uBand: { value: new THREE.Color(0x9fc4d6) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vPos;
+      void main() {
+        vPos = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uTop, uBottom, uBand;
+      varying vec3 vPos;
+      void main() {
+        vec3 n = normalize(vPos);
+        float h = n.y * 0.5 + 0.5;
+        vec3 col = mix(uBottom, uTop, pow(h, 0.85));
+        float band = exp(-pow((n.y - 0.36) / 0.24, 2.0)) * smoothstep(-0.3, 0.5, n.z);
+        float strip = exp(-pow((n.x + 0.64) / 0.13, 4.0)) * smoothstep(-0.6, 0.1, n.z) * (1.0 - smoothstep(0.65, 0.95, abs(n.y)));
+        float warm = exp(-pow((n.x - 0.71) / 0.22, 4.0) - pow((n.y - 0.13) / 0.65, 4.0));
+        col += uBand * band * 0.48;
+        col += vec3(0.75, 0.88, 0.90) * strip * 1.65;
+        col += vec3(0.85, 0.73, 0.56) * warm * 0.65;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  })
+  scene.add(new THREE.Mesh(geo, mat))
+  return scene
+}
+
+// ---------------------------------------------------------------------------
+// Camera rig
+// ---------------------------------------------------------------------------
+
+/**
+ * A dolly rig. Position and target are separate splines so the camera can move
+ * sideways while still looking at the subject, and `roll` is driven separately
+ * because a tiny amount of it is the difference between "camera on rails" and
+ * "camera on a gimbal".
+ */
+export class CameraRig {
+  constructor() {
+    this.keys = []
+    this.flowStrength = 0
+  }
+
+  flow(strength = 0.65) {
+    this.flowStrength = strength
+    return this
+  }
+
+  /**
+   * @param {number} t      absolute seconds
+   * @param {number[]} pos  [x, y, z]
+   * @param {number[]} look [x, y, z]
+   * @param {object} opts   { roll, fov, ease }
+   */
+  at(t, pos, look, opts = {}) {
+    this.keys.push({
+      t,
+      pos: new THREE.Vector3(...pos),
+      look: new THREE.Vector3(...look),
+      roll: opts.roll ?? 0,
+      fov: opts.fov ?? 34,
+      ease: opts.ease ?? EASE.inOut,
+    })
+    this.keys.sort((a, b) => a.t - b.t)
+    return this
+  }
+
+  /** Position/target at time t, eased between the bracketing keys. */
+  sample(t) {
+    const k = this.keys
+    if (!k.length) return { pos: new THREE.Vector3(), look: new THREE.Vector3(), roll: 0, fov: 34 }
+    if (t <= k[0].t) return k[0]
+    if (t >= k[k.length - 1].t) return k[k.length - 1]
+
+    let i = 0
+    while (i < k.length - 1 && k[i + 1].t <= t) i++
+    const a = k[i]
+    const b = k[i + 1]
+    const span = b.t - a.t
+    const raw = span === 0 ? 1 : (t - a.t) / span
+    if (this.flowStrength) {
+      const derivative = (index, read) => {
+        if (index === 0 || index === k.length - 1) return 0
+        const previousSpan = k[index].t - k[index - 1].t
+        const nextSpan = k[index + 1].t - k[index].t
+        const previousSlope = (read(k[index]) - read(k[index - 1])) / previousSpan
+        const nextSlope = (read(k[index + 1]) - read(k[index])) / nextSpan
+        if (previousSlope * nextSlope <= 0) return 0
+        return Math.sign(previousSlope) * Math.min(Math.abs((previousSlope * nextSpan + nextSlope * previousSpan) / (previousSpan + nextSpan)) * this.flowStrength, Math.abs(previousSlope) * 3, Math.abs(nextSlope) * 3)
+      }
+      const interpolate = read => {
+        const squared = raw * raw
+        const cubed = squared * raw
+        return (2 * cubed - 3 * squared + 1) * read(a) + (cubed - 2 * squared + raw) * span * derivative(i, read) + (-2 * cubed + 3 * squared) * read(b) + (cubed - squared) * span * derivative(i + 1, read)
+      }
+      return {
+        pos: new THREE.Vector3(...['x', 'y', 'z'].map(axis => interpolate(key => key.pos[axis]))),
+        look: new THREE.Vector3(...['x', 'y', 'z'].map(axis => interpolate(key => key.look[axis]))),
+        roll: interpolate(key => key.roll),
+        fov: interpolate(key => key.fov),
+      }
+    }
+    const k1 = (b.ease ?? EASE.inOut)(clamp(raw, 0, 1))
+
+    return {
+      pos: a.pos.clone().lerp(b.pos, k1),
+      look: a.look.clone().lerp(b.look, k1),
+      roll: lerp(a.roll, b.roll, k1),
+      fov: lerp(a.fov, b.fov, k1),
+    }
+  }
+
+  /**
+   * Applies the sampled pose plus a handheld offset.
+   *
+   * The offset is a sum of two incommensurate sines per axis: it never repeats
+   * over the film's length, and — because it is a function of absolute t — it
+   * is identical on every worker.
+   */
+  apply(t, camera, rig, { handheld = 0.020, handheldSpeed = 0.32 } = {}) {
+    const s = this.sample(t)
+    camera.position.copy(s.pos)
+    camera.fov = s.fov
+    camera.updateProjectionMatrix()
+
+    const dir = new THREE.Vector3().subVectors(s.look, s.pos).normalize()
+    const target = s.pos.clone().add(dir)
+
+    if (handheld > 0) {
+      const a = t * handheldSpeed * 1.00 + 11.3
+      const b = t * handheldSpeed * 1.618 + 41.7
+      const c = t * handheldSpeed * 2.414 + 7.1
+      rig.position.set(
+        Math.sin(a) * handheld + Math.sin(c * 0.7) * handheld * 0.4,
+        Math.cos(b) * handheld * 0.72 + Math.sin(a * 0.53) * handheld * 0.3,
+        Math.sin(b * 0.41) * handheld * 0.55,
+      )
+    } else {
+      rig.position.set(0, 0, 0)
+    }
+
+    camera.lookAt(target)
+    if (s.roll) camera.rotateZ(s.roll * Math.PI / 180)
+    return s
+  }
+}
+
+/** Deterministic jitter for want of a noise function in the rig. */
+export function jitter(t, seed, amount) {
+  return (hash11(Math.floor(t * 24), seed) - 0.5) * 2 * amount
 }

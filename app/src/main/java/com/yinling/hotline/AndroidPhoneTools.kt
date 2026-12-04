@@ -1,12 +1,23 @@
 package com.yinling.hotline
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.Base64
+import com.yinling.core.ActionObservation
 import com.yinling.core.ManualActionPolicy
 import com.yinling.core.AgentTools
 import com.yinling.core.AgentToolSpec
 import com.yinling.core.PhoneToolCatalog
+import com.yinling.core.PhoneTool
+import com.yinling.core.ScreenElement
+import com.yinling.core.ScreenImage
 import com.yinling.core.ScreenSnapshot
 import com.yinling.core.ToolCall
 import com.yinling.core.ToolResult
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -14,8 +25,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-/** The Android implementation of the phone tools. Platform safety is rechecked before side effects. */
 class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
+
+    /**
+     * A page snapshot that shows only one zoomed region, with its controls renumbered (`z1`..`zN`).
+     *
+     * It is served by [observe] while the underlying page is unchanged, so the loop's next planning
+     * step sees the region's candidates as the page. [deZoom] maps a `z` id back to the real control
+     * when the model finally presses one.
+     */
+    private var zoomOverride: ScreenSnapshot? = null
+    private var zoomBaseRevision: String = ""
+    private val zoomIds = mutableMapOf<String, String>()
 
     private fun injectText(text: String): ToolResult = try {
         val escaped = text.replace(" ", "%s")
@@ -34,26 +55,76 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
     }
 
     private companion object {
-        /** Tools that need an accessibility node, which a blind page does not provide. */
-        val NODE_BASED_TOOLS = setOf("click", "tap_text", "long_press", "input_text", "scroll")
+        /**
+         * "Wait for the page to settle" after an action: at most [SETTLE_ROUNDS] extra looks, and at
+         * most [SETTLE_BUDGET_MS] in total. A live page (Meituan animates continuously) never settles,
+         * so without a budget the loop took six full-tree snapshots — around 16 seconds per tap.
+         */
+        const val SETTLE_ROUNDS = 5
+        const val SETTLE_BUDGET_MS = 5_000L
+
+        /** Smallest region `zoom` accepts on either axis; below it the crop says nothing new. */
+        const val MIN_ZOOM_SIDE = 0.15f
     }
 
     override val catalog: List<AgentToolSpec>
         get() = PhoneToolCatalog.available(app.session.visionEnabled) + SkillCatalog.toolSpec
 
     override suspend fun observe(): ScreenSnapshot = withContext(Dispatchers.Main.immediate) {
-        (ScreenAccessService.active?.snapshot() ?: ScreenSnapshot(null, emptyList()))
-            .copy(launchableApps = app.launchableApps())
+        val fresh = (ScreenAccessService.active?.snapshot() ?: ScreenSnapshot(null, emptyList()))
+            .copy(launchableApps = app.launchableApps(), systemValues = systemValues())
+        val zoom = zoomOverride
+        if (zoom != null && zoomBaseRevision == fresh.revision) {
+            // The cropped snapshot keeps the region's ids valid, and carries the app name so the
+            // rendered page still says where the person is.
+            zoom.copy(app = fresh.app ?: zoom.app, launchableApps = fresh.launchableApps, systemValues = fresh.systemValues)
+        } else {
+            if (zoom != null) clearZoom()
+            fresh
+        }
+    }
+
+    private fun systemValues(): Map<String, String> {
+        val goal = app.session.state.value.goal
+        val keys = buildList {
+            if (listOf("字号", "字体", "字太小", "字太大").any(goal::contains)) add(android.provider.Settings.System.FONT_SCALE)
+            if (listOf("亮度", "调亮", "调暗", "屏幕太暗", "屏幕太亮").any(goal::contains)) add(android.provider.Settings.System.SCREEN_BRIGHTNESS)
+        }
+        return keys.mapNotNull { key ->
+            runCatching { android.provider.Settings.System.getString(app.contentResolver, key) }
+                .getOrNull()?.let { key to it }
+        }.toMap()
     }
 
     override suspend fun execute(call: ToolCall): ToolResult = withContext(Dispatchers.Main.immediate) {
-        if (call.name == "screenshot" && !app.session.visionEnabled) {
+        if (!app.session.visionEnabled && call.name in setOf("screenshot", "zoom")) {
             return@withContext ToolResult(false, "未开启视觉模型，请使用控件列表。", "vision_disabled")
         }
         // Skill lookup is pure data, available everywhere and never touches the screen.
-        if (call.name == "load_skill") return@withContext SkillCatalog.load(call)
+        if (call.name == "load_skill") return@withContext SkillCatalog.load(
+            call, observe(), SkillCatalog.familyOf(app.session.state.value.goal),
+        )
+        if (call.name == "zoom") return@withContext zoom(call)
 
         ManualActionPolicy.checkText(call.name, call.text)?.let { return@withContext it }
+        // Long-term memory: pure local data, no screen access. It runs after the sensitive-word
+        // check above on purpose, so "记住我的支付密码" is still routed to the person.
+        if (call.name == "remember") {
+            val text = call.text.trim()
+            return@withContext when {
+                text.isBlank() -> ToolResult(false, "没有要记住的内容。", "empty")
+                app.memories.remember(text) -> ToolResult(true, "记住了。以后办事会参考这条。")
+                else -> ToolResult(false, "这句话已经记过，或者超长，没有重复保存。", "memory_rejected")
+            }
+        }
+        if (call.name == "forget") {
+            val removed = app.memories.forget(call.text)
+            return@withContext if (removed > 0) {
+                ToolResult(true, "已忘掉 $removed 条记忆。")
+            } else {
+                ToolResult(false, "没有找到要忘掉的记忆。", "memory_not_found")
+            }
+        }
         if (call.name == "current_time") {
             // The person speaks in relative time and nothing else in the request says what today is.
             val now = java.text.SimpleDateFormat("yyyy年M月d日 EEEE HH:mm", java.util.Locale.CHINA)
@@ -67,7 +138,7 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
         // Navigation and app launching work without the accessibility service.
         if (call.name in setOf("back", "home", "recents")) {
             val service = ScreenAccessService.active
-                ?: return@withContext ToolResult(false, "请先开启银龄专线的辅助功能，再点接着办。", "requires_user")
+                ?: return@withContext ToolResult(false, "请先开启银龄智办的辅助功能，再点接着办。", "requires_user")
             return@withContext service.perform(call)
         }
         if (call.name == "open_app") {
@@ -75,7 +146,7 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
             return@withContext if (opened) {
                 ToolResult(true, "已请求打开“${call.argument}”。页面变化后需要核对结果。")
             } else {
-                ToolResult(false, "没有找到唯一的应用“${call.argument}”，请从应用列表重新选择。", "unknown_app")
+                ToolResult(false, "应用“${call.argument}”不可用、名称不唯一或受系统限制，请从可打开的应用列表重新选择。", "unknown_app")
             }
         }
         // Focused-field typing for pages without an accessibility tree. The accessibility path
@@ -84,7 +155,12 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
             val service = ScreenAccessService.active
                 ?: return@withContext ToolResult(false, "无法确认页面安全，请您自己输入后按继续。", "requires_user")
             service.validateFocusedInput(call.revision)?.let { return@withContext it }
-            return@withContext withContext(Dispatchers.IO) { injectText(call.text) }
+            // Injection bypasses the accessibility action path, so no before/after page snapshot is
+            // taken here and the local effect verdict stays UNKNOWN. Saying that is the honest
+            // option: an unverified input is not a verified one.
+            return@withContext withContext(Dispatchers.IO) { injectText(call.text) }.copy(
+                effectDetail = "输入注入路径未做页面核验（没有前后快照），本地判定为 UNKNOWN",
+            )
         }
         if (call.name == "open_settings") {
             app.openDisplaySettings()
@@ -92,7 +168,7 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
         }
 
         val service = ScreenAccessService.active
-            ?: return@withContext ToolResult(false, "请先开启银龄专线的辅助功能，再点接着办。", "requires_user")
+            ?: return@withContext ToolResult(false, "请先开启银龄智办的辅助功能，再点接着办。", "requires_user")
 
         // Clipboard route for apps that block both node writing and input injection. The target app
         // has to perform the paste itself, because since Android 10 only the foreground app may
@@ -101,24 +177,49 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
             service.validateFocusedInput(call.revision)?.let { return@withContext it }
             val clipboard = app.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as android.content.ClipboardManager
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("银龄专线", call.text))
-            try {
-                return@withContext service.pasteIntoFocusedField(call.revision)
-            } finally {
-                // The clipboard is process-wide, and the pasted text may be private. Do not leave
-                // it behind for the next app that reads the clipboard.
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    clipboard.clearPrimaryClip()
-                } else {
-                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("银龄智办", call.text))
+            val outcome = service.pasteIntoFocusedField(call.revision)
+            if (outcome !is com.yinling.hotline.ScreenAccessService.PasteOutcome.Pasted) {
+                // Keep the text on the clipboard: the paste did not land, and both documented ways
+                // out of that — the input method's clipboard suggestion bar, and the person pasting
+                // by hand — need it to still be there. `wechat_input` step 3 taps that suggestion
+                // bar; wiping the clipboard first made that step impossible to follow.
+                //
+                // The tradeoff is deliberate. This text is what the person asked to send, and only
+                // the foreground app can read it; leaving it is what saves an elderly user from
+                // typing a whole sentence by hand and then watching it be thrown away.
+                val detail = when (outcome) {
+                    is com.yinling.hotline.ScreenAccessService.PasteOutcome.NotPastedClipboardKept -> outcome.detail
+                    is com.yinling.hotline.ScreenAccessService.PasteOutcome.Failed -> outcome.detail
+                    is com.yinling.hotline.ScreenAccessService.PasteOutcome.Pasted -> ""
                 }
+                return@withContext ToolResult(
+                    false, detail, "requires_user",
+                    effectDetail = "剪贴板粘贴路径未做页面核验（没有前后快照），本地判定为 UNKNOWN",
+                )
             }
+            // It landed in the field, so there is no reason to leave it process-wide.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                clipboard.clearPrimaryClip()
+            } else {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+            }
+            return@withContext ToolResult(
+                true, outcome.detail, screenChanged = true,
+                effectDetail = "剪贴板粘贴路径未做页面核验（没有前后快照），本地判定为 UNKNOWN",
+            )
         }
+
+        // A zoomed candidate is a `z` id that only exists in the cropped snapshot; translate it back
+        // to the real control, with a fresh screen to bind the identity to, before anything else
+        // looks at it. A `z` id whose page has since moved on will fail the ordinary stale check.
+        val action = deZoom(call, service)
 
         // WeChat and similar apps expose no accessibility tree. Tools that look a control up by id
         // or by label cannot work there at all, so say so once instead of burning retries on them.
+        // `PhoneTool.targeted` is the registry's name for exactly those tools.
         val observedBefore = service.snapshot()
-        if (observedBefore.elements.isEmpty() && call.name in NODE_BASED_TOOLS) {
+        if (observedBefore.elements.isEmpty() && action.name in PhoneTool.targeted) {
             return@withContext ToolResult(
                 false,
                 "这个页面读不到任何控件（微信等会屏蔽），click/tap_text 无法使用。请改用 tap_xy 按截图位置点按。",
@@ -131,26 +232,32 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
             delay(100) // Remove our panel from screenshots and touch dispatch.
             currentCoroutineContext().ensureActive()
             val before = service.snapshot()
-            val result = service.perform(call)
+            val result = service.perform(action)
             if (!result.success) return@withContext result
-            // Observe until stable (bounded); accepting an Android action is not task completion.
+            // Observe until stable, but never past the budget; accepting an Android action is not
+            // task completion, and a page that keeps moving is not a reason to keep looking.
             delay(250)
+            val settleDeadline = System.currentTimeMillis() + SETTLE_BUDGET_MS
             var after = service.snapshot()
-            for (attempt in 0 until 5) {
+            for (attempt in 0 until SETTLE_ROUNDS) {
+                if (System.currentTimeMillis() >= settleDeadline) break
                 delay(150)
                 val next = service.snapshot()
                 if (next.revision == after.revision) break
                 after = next
             }
             val changed = before.revision != after.revision
+            val effect = ActionObservation.verify(action, before, after)
             result.copy(
                 screenChanged = changed,
                 detail = result.detail + if (changed) " 页面有变化，需核对目标结果。" else " 页面暂无变化，可等待或调整操作。",
+                effect = effect.effect,
+                effectDetail = effect.reason,
                 // A screenshot was valid at capture time. Meituan-style pages animate while the
                 // post-action revision is being sampled, and dropping the image made AgentLoop see
                 // "screenshot failed (ok)" until it gave up. Only bind non-screenshot images to the
                 // revision they were captured for.
-                image = if (call.name == "screenshot") {
+                image = if (action.name == "screenshot") {
                     result.image
                 } else {
                     result.image?.takeIf { it.revision == after.revision }
@@ -163,5 +270,122 @@ class AndroidPhoneTools(private val app: HotlineApp) : AgentTools {
         } finally {
             OverlayService.hideForAction(false)
         }
+    }
+
+    // ---- zoom (the fourth rung of the escalation ladder) ---------------------
+
+    /**
+     * Crop and enlarge one normalised region, and renumber the actionable controls inside it.
+     *
+     * The capture is the ordinary screenshot path, so it goes through the same consent and the same
+     * capture-protection handling; only the last step differs. Grid lines visible in the crop are the
+     * *full screen's* 5%/10% grid (the grid is drawn before the screenshot is encoded), which the
+     * returned text states so the model does not read them as a fresh scale.
+     */
+    private suspend fun zoom(call: ToolCall): ToolResult {
+        val service = ScreenAccessService.active
+            ?: return ToolResult(false, "请先开启银龄智办的辅助功能，再试放大。", "requires_user")
+        val screen = service.snapshot()
+        if (screen.sensitive) {
+            return ToolResult(false, "这一页涉及身份或支付验证，不能放大发给模型，请您自己看。", "requires_user")
+        }
+        val region = parseRegion(call.region)
+            ?: return ToolResult(
+                false,
+                "region 应为归一化的 左,上,宽,高（形如 0.70,0.05,0.28,0.18），且宽和高都至少 $MIN_ZOOM_SIDE。",
+                "invalid_region",
+            )
+        val shot = service.perform(call.copy(name = "screenshot", region = ""))
+        val image = shot.image
+            ?: return ToolResult(false, shot.detail, if (shot.success) "zoom_failed" else shot.code)
+        val full = decodeBitmap(image) ?: return ToolResult(false, "放大失败：截图无法解码。", "zoom_failed")
+        return try {
+            val left = (region[0] * full.width).roundToInt().coerceIn(0, max(0, full.width - 1))
+            val top = (region[1] * full.height).roundToInt().coerceIn(0, max(0, full.height - 1))
+            val width = (region[2] * full.width).roundToInt().coerceIn(1, full.width - left)
+            val height = (region[3] * full.height).roundToInt().coerceIn(1, full.height - top)
+            val crop = Bitmap.createBitmap(full, left, top, width, height)
+            val bytes = try {
+                ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            } finally {
+                crop.recycle()
+            }
+            val revision = "zoom:${screen.revision}"
+            val inside = screen.elements.filter { element ->
+                actionable(element) && element.bounds.size == 4 &&
+                    element.bounds[0] >= left && element.bounds[2] <= left + width &&
+                    element.bounds[1] >= top && element.bounds[3] <= top + height
+            }
+            zoomIds.clear()
+            val renumbered = inside.mapIndexed { index, element ->
+                val id = "z${index + 1}"
+                zoomIds[id] = element.id
+                element.copy(id = id, parentId = null)
+            }
+            zoomOverride = screen.copy(revision = revision, labels = emptyList(), elements = renumbered)
+            zoomBaseRevision = screen.revision
+            val listed = renumbered.joinToString("、") { element ->
+                val label = element.text.ifBlank { element.description }.take(20).ifBlank { "未命名控件" }
+                "[${element.id}]$label（原编号 ${zoomIds[element.id]}）"
+            }
+            ToolResult(
+                true,
+                buildString {
+                    append("已放大区域（原编号在括号里）。")
+                    if (renumbered.isEmpty()) {
+                        append("这个区域里没有读到可点按的控件，可以换个区域或改用 tap_xy 按图上位置点。")
+                    } else {
+                        append("区域内候选：$listed。要用它们就直接 click 这些编号。")
+                    }
+                    append("注意：图上的网格线仍是整屏的 5%/10% 网格，不是这块区域的刻度。")
+                },
+                "ok",
+                image = ScreenImage(
+                    Base64.encodeToString(bytes, Base64.NO_WRAP),
+                    revision,
+                    "image/png",
+                    protected = image.protected,
+                ),
+            )
+        } finally {
+            full.recycle()
+        }
+    }
+
+    private fun parseRegion(raw: String): FloatArray? {
+        val parts = raw.split(',').map { it.trim().toFloatOrNull() ?: return null }
+        if (parts.size != 4) return null
+        val left = parts[0]
+        val top = parts[1]
+        val width = parts[2]
+        val height = parts[3]
+        if (left !in 0f..1f || top !in 0f..1f) return null
+        if (width < MIN_ZOOM_SIDE || height < MIN_ZOOM_SIDE) return null
+        if (left + width > 1.001f || top + height > 1.001f) return null
+        return floatArrayOf(left, top, width, height)
+    }
+
+    private fun deZoom(call: ToolCall, service: ScreenAccessService): ToolCall {
+        val realId = zoomIds[call.target] ?: return call
+        val screen = service.snapshot()
+        return call.copy(target = realId, revision = screen.revision, observedScreen = screen)
+    }
+
+    private fun clearZoom() {
+        zoomOverride = null
+        zoomBaseRevision = ""
+        zoomIds.clear()
+    }
+
+    private fun actionable(element: ScreenElement): Boolean =
+        element.id.isNotBlank() && element.bounds.size == 4 &&
+            (element.clickable || element.longClickable || element.editable ||
+                element.scrollable || element.isSlider)
+
+    private fun decodeBitmap(image: ScreenImage): Bitmap? = try {
+        val bytes = Base64.decode(image.base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } catch (_: Exception) {
+        null
     }
 }
